@@ -127,7 +127,7 @@ impl MetalRenderer {
         }
     }
 
-    fn switch_pixel_format(&mut self, format: MTLPixelFormat) -> Result<()> {
+    pub(super) fn switch_pixel_format(&mut self, format: MTLPixelFormat) -> Result<()> {
         #[cfg(feature = "runtime_shaders")]
         let library = self
             .device

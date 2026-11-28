@@ -24,6 +24,9 @@ font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfin
 # Vendoring only, not for upstream (vulpine BT12): surface-bgra.patch stays off unless a build asks for it (the
 # published crate's behavior, a panic on a BGRA buffer); apps/native-kit/patches/upstream-harness turns it on.
 upstream-surface-bgra = []
+# vulpine (FOX9-a443f2, FGL2): a half-float surface (`64RGBAHalf`, RGBA16Float) painted as it is, so a colour past
+# sRGB reaches a wide-gamut frame; implies the BGRA surface path it shares its pipeline with.
+vulpine-surface-half = ["upstream-surface-bgra"]
 
 [dependencies]
 gpui.workspace = true
