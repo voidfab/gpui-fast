@@ -1539,12 +1539,17 @@ impl MetalRenderer {
             // plane, full color: a renderer's or a compositor's output), sampled
             // as it is.
             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
-            let bgra =
-                cfg!(feature = "upstream-surface-bgra") && pixel_format == kCVPixelFormatType_32BGRA;
+            // vulpine (FOX9-a443f2, FGL2): a half-float surface (64RGBAHalf, extended-sRGB values) shares the BGRA
+            // path: one plane, sampled as it is, so a colour past sRGB reaches a wide-gamut frame.
+            let half = cfg!(feature = "vulpine-surface-half")
+                && pixel_format == objc2_core_video::kCVPixelFormatType_64RGBAHalf;
+            let bgra = half
+                || cfg!(feature = "upstream-surface-bgra")
+                    && pixel_format == kCVPixelFormatType_32BGRA;
             anyhow::ensure!(
                 bgra || pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 "unsupported surface pixel format: {pixel_format:#x} \
-                 (surfaces take 420YpCbCr8BiPlanarFullRange or 32BGRA)"
+                 (surfaces take 420YpCbCr8BiPlanarFullRange, 32BGRA or 64RGBAHalf)"
             );
             if bgra != bgra_bound {
                 command_encoder.setRenderPipelineState(if bgra {
@@ -1584,7 +1589,11 @@ impl MetalRenderer {
                 // A non-planar buffer is its own plane 0, the buffer's size.
                 let texture = plane_texture(
                     0,
-                    MTLPixelFormat::BGRA8Unorm,
+                    if half {
+                        MTLPixelFormat::RGBA16Float
+                    } else {
+                        MTLPixelFormat::BGRA8Unorm
+                    },
                     CVPixelBufferGetWidth(image_buffer),
                     CVPixelBufferGetHeight(image_buffer),
                 )?;
@@ -2391,5 +2400,110 @@ mod tests {
             assert!(blue.abs_diff(40) <= 1, "blue {blue}");
             assert_eq!(*alpha, 255);
         }
+    }
+
+    /// vulpine (FOX9-a443f2, FGL2): a half-float surface (`64RGBAHalf`, one plane of RGBA16Float) keeps a colour past
+    /// sRGB into a wide-gamut frame: the brand's P3 orange as extended sRGB, (1.081, 0.343, -0.171).
+    #[test]
+    #[cfg_attr(not(feature = "vulpine-surface-half"), ignore = "vulpine-surface-half is off")]
+    fn render_half_float_core_video_surface_keeps_extended_values() {
+        let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+        let attributes = CFDictionary::from_slices(
+            &[surface_properties_key],
+            &[&*CFDictionary::<CFType, CFType>::empty()],
+        );
+        let mut image_buffer = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                CVPixelBufferCreate(
+                    None,
+                    16,
+                    16,
+                    objc2_core_video::kCVPixelFormatType_64RGBAHalf,
+                    Some(attributes.as_opaque()),
+                    ptr::NonNull::from(&mut image_buffer),
+                )
+            },
+            kCVReturnSuccess
+        );
+        let image_buffer =
+            unsafe { CFRetained::from_raw(ptr::NonNull::new(image_buffer).unwrap()) };
+        // halves of 1.081, 0.343, -0.171 and 1.0
+        let texel: [u16; 4] = [0x3c53, 0x357d, 0xb179, 0x3c00];
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
+                kCVReturnSuccess
+            );
+            let bytes = objc2_core_video::CVPixelBufferGetBaseAddress(&image_buffer).cast::<u8>();
+            let row = objc2_core_video::CVPixelBufferGetBytesPerRow(&image_buffer);
+            for y in 0..16 {
+                let line = slice::from_raw_parts_mut(bytes.add(y * row).cast::<u16>(), 16 * 4);
+                for pixel in line.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&texel);
+                }
+            }
+            assert_eq!(
+                CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty()),
+                kCVReturnSuccess
+            );
+        }
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            image_buffer: image_buffer.clone(),
+        });
+        drop(image_buffer);
+        scene.finish();
+
+        // a wide renderer of its own: the process-wide headless switch would turn every other test's renderer wide
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        renderer.switch_pixel_format(WIDE_FORMAT).unwrap();
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(16);
+            descriptor.setHeight(16);
+        }
+        descriptor.setPixelFormat(WIDE_FORMAT);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        let uses_shared_storage = cfg!(target_os = "ios") || renderer.is_apple_gpu;
+        descriptor.setStorageMode(if uses_shared_storage {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        let target_texture = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .unwrap();
+        let command_buffer = renderer
+            .render_frame(&scene, &target_texture, size(DevicePixels(16), DevicePixels(16)))
+            .unwrap();
+        if !uses_shared_storage {
+            let blit = command_buffer.blitCommandEncoder().unwrap();
+            blit.synchronizeResource(ProtocolObject::from_ref(&*target_texture));
+            blit.endEncoding();
+        }
+        drop(scene);
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
+        drop(renderer);
+        wide_gamut::read_wide_texture(&target_texture).unwrap();
+        let readback = take_wide_readback().expect("the wide frame's values");
+        let [red, green, blue, alpha] = readback.pixel(8, 8);
+        assert!((red - 1.081).abs() < 0.01, "red {red}: past sRGB, kept");
+        assert!((green - 0.343).abs() < 0.01, "green {green}");
+        assert!((blue + 0.171).abs() < 0.01, "blue {blue}: negative, kept");
+        assert!((alpha - 1.0).abs() < 0.01, "alpha {alpha}");
     }
 }
