@@ -228,6 +228,8 @@ mod tests {
                 padding: 0,
                 bounds: Default::default(),
             },
+            corner_smoothing: 0.,
+            smoothing_pad: 0,
         });
         scene.finish();
         scene

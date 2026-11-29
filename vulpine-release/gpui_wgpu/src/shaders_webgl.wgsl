@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
 
 // Each texel of `t_instances` packs four 32-bit words of instance data. Most
@@ -138,7 +139,8 @@ fn read_transformation(cursor: ptr<function, InstanceCursor>) -> TransformationM
 fn load_quad(instance_id: u32) -> Quad {
     // Keep this fixed-layout decoder explicit. Some WebGL shader compilers fail
     // to optimize the cursor's branches and dynamic vector indexing for quads.
-    let first_texel_index = instance_id * 10u;
+    // vulpine (FOX9-cb9e18): 11 texels, the corner smoothing and its padding in the last.
+    let first_texel_index = instance_id * 11u;
     let width = textureDimensions(t_instances).x;
     let texel0 = fetch_instance_texel(first_texel_index, width);
     let texel1 = fetch_instance_texel(first_texel_index + 1u, width);
@@ -150,6 +152,7 @@ fn load_quad(instance_id: u32) -> Quad {
     let texel7 = fetch_instance_texel(first_texel_index + 7u, width);
     let texel8 = fetch_instance_texel(first_texel_index + 8u, width);
     let texel9 = fetch_instance_texel(first_texel_index + 9u, width);
+    let texel10 = fetch_instance_texel(first_texel_index + 10u, width);
 
     let values0 = bitcast<vec4<f32>>(texel0);
     let values1 = bitcast<vec4<f32>>(texel1);
@@ -161,6 +164,7 @@ fn load_quad(instance_id: u32) -> Quad {
     let values7 = bitcast<vec4<f32>>(texel7);
     let values8 = bitcast<vec4<f32>>(texel8);
     let values9 = bitcast<vec4<f32>>(texel9);
+    let values10 = bitcast<vec4<f32>>(texel10);
 
     return Quad(
         texel0.x,
@@ -187,6 +191,8 @@ fn load_quad(instance_id: u32) -> Quad {
         Hsla(values7.x, values7.y, values7.z, values7.w),
         Corners(values8.x, values8.y, values8.z, values8.w),
         Edges(values9.x, values9.y, values9.z, values9.w),
+        values10.x,
+        array<u32, 3>(texel10.y, texel10.z, texel10.w),
     );
 }
 
@@ -248,7 +254,8 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 }
 
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
-    var cursor = instance_cursor(instance_id * 24u);
+    // vulpine (FOX9-cb9e18): 26 words, the corner smoothing and its padding last.
+    var cursor = instance_cursor(instance_id * 26u);
     return PolychromeSprite(
         read_word(&cursor),
         read_word(&cursor),
@@ -258,5 +265,7 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_bounds(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
     );
 }

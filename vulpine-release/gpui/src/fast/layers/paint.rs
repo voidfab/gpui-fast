@@ -562,6 +562,8 @@ pub(crate) fn insert_tile_quads(
                         ),
                     },
                 },
+                corner_smoothing: 0.,
+                smoothing_pad: 0,
             });
         }
     }

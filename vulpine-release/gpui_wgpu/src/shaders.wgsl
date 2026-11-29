@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 /* Functions useful for debugging:
 
 // A heat map color for debugging (blue -> cyan -> green -> yellow -> red).
@@ -312,6 +313,10 @@ fn oklab_to_linear_srgb(color: vec4<f32>) -> vec4<f32> {
 
 fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     let alpha = above.a + below.a * (1.0 - above.a);
+    // vulpine (FOX9-ec9c60), after Plays (MIT): two clear colours make clear, not 0 / 0.
+    if (alpha == 0.0) {
+        return vec4<f32>(0.0);
+    }
     let color = (above.rgb * above.a + below.rgb * below.a * (1.0 - above.a)) / alpha;
     return vec4<f32>(color, alpha);
 }
@@ -525,6 +530,9 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+    // vulpine (FOX9-cb9e18): read by the Metal renderer only; this one draws circular corners.
+    corner_smoothing: f32,
+    smoothing_pad: array<u32, 3>,
 }
 
 struct QuadVarying {
@@ -1268,6 +1276,9 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    // vulpine (FOX9-cb9e18): read by the Metal renderer only; this one draws circular corners.
+    corner_smoothing: f32,
+    smoothing_pad: u32,
 }
 
 

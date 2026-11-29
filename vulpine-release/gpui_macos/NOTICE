@@ -17,3 +17,43 @@ Backdrop blur (vulpine FOX9-a010dd, 2026-11-28)
   Changed from skathi-gpui: ported onto this fork's objc2-metal renderer and its fast:: seams (rounded clip
   groups, retained layers, the in-frame painter); no corner shapes, shader effects, effect history or isolated
   layers; the blur's own order inside a scene layer; a CPU twin the readback is tested against.
+
+Continuous corners and the clear-over-clear guard (vulpine FOX9-cb9e18, FOX9-ec9c60, 2026-11-29)
+
+  The superellipse (continuous) corners on this branch, and the guard in over() that keeps two clear colours from
+  dividing 0 by 0, are ported, with changes, from Plays, whose own additions to its vendored copy of Zed's gpui are
+  under this licence (Plays' vendored gpui itself keeps Zed's Apache License, Version 2.0, as this repository does):
+
+    MIT License
+
+    Copyright (c) 2026 2dubs LLC
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+  Files carrying ported code, each marked "vulpine (FOX9-cb9e18)" or "vulpine (FOX9-ec9c60)" where it changes:
+    crates/gpui/src/scene.rs             Quad::corner_smoothing, PolychromeSprite::corner_smoothing
+    crates/gpui/src/style.rs, styled.rs  Style::corner_smoothing, Styled::superellipse, SUPERELLIPSE_SMOOTHING
+    crates/gpui/src/window.rs            Window::paint_quad_with_smoothing, Window::paint_image_with_smoothing
+    crates/gpui_apple/src/shaders.metal  squircle_corner, quad_sdf_smoothed, squircle_corner_sdf, squircle_sdf, over()
+    crates/gpui_wgpu/src/shaders.wgsl, crates/gpui_windows/src/shaders.hlsl   over()
+
+  Changed from Plays: ported onto this fork's renderers and fast:: seams (retained tiles hash the smoothing; a
+  smoothed corner is never baked as a solid tile background; a border-only quad's split keeps clear of the longer
+  corner); the quad padded to 44 words for the WebGL decoder; the wgpu and DirectX renderers carry the field and
+  draw circular corners; no backdrop, visualizer or media code.

@@ -84,7 +84,8 @@ fn covers(quad: &Quad, viewport: Bounds<ScaledPixels>) -> bool {
             return false;
         }
     }
-    let radii = &quad.corner_radii;
+    // vulpine (FOX9-cb9e18): a superellipse corner curves over up to (1 + smoothing) times its radius.
+    let radii = &crate::fast::continuous::corner_reach(quad);
     let (min, max) = (quad.bounds.origin, quad.bounds.bottom_right());
     let corners = [
         (radii.top_left, min.x, min.y),

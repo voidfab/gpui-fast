@@ -494,6 +494,8 @@ mod tests {
             border_color: Default::default(),
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
+            corner_smoothing: 0.,
+            smoothing_pad: [0; 3],
         }
     }
 

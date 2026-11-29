@@ -251,6 +251,10 @@ float gaussian(float x, float sigma) {
 float4 over(float4 below, float4 above) {
     float4 result;
     float alpha = above.a + below.a * (1.0 - above.a);
+    // vulpine (FOX9-ec9c60), after Plays (MIT): two clear colours make clear, not 0 / 0.
+    if (alpha == 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     result.rgb = (above.rgb * above.a + below.rgb * below.a * (1.0 - above.a)) / alpha;
     result.a = alpha;
     return result;
@@ -508,6 +512,9 @@ struct Quad {
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
+    // vulpine (FOX9-cb9e18): read by the Metal renderer only; this one draws circular corners.
+    float corner_smoothing;
+    uint smoothing_pad[3];
 };
 
 struct QuadVertexOutput {
@@ -1220,6 +1227,9 @@ struct PolychromeSprite {
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
+    // vulpine (FOX9-cb9e18): read by the Metal renderer only; this one draws circular corners.
+    float corner_smoothing;
+    uint smoothing_pad;
 };
 
 struct PolychromeSpriteVertexOutput {

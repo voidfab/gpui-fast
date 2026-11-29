@@ -377,6 +377,8 @@ pub(crate) fn paint(
         corner_radii: Default::default(),
         tile,
         opacity: window.element_opacity(),
+        corner_smoothing: 0.,
+        smoothing_pad: 0,
     });
 
     Ok(())
@@ -891,6 +893,8 @@ mod tests {
                 },
             },
             corner_radii: Default::default(),
+            corner_smoothing: 0.,
+            smoothing_pad: 0,
         });
         scene
     }

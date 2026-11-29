@@ -142,6 +142,8 @@ fn scenes(tiles: &[TileCoord], nudge: f32) -> (Scene, Scene) {
                     size: size(crate::DevicePixels(512), crate::DevicePixels(512)),
                 },
             },
+            corner_smoothing: 0.,
+            smoothing_pad: 0,
         });
     }
     layered.pop_layer();

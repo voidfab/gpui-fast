@@ -13,6 +13,10 @@ pub use gpui_macros::{
 };
 const ELLIPSIS: SharedString = SharedString::new_static("…");
 
+/// vulpine (FOX9-cb9e18): the corner smoothing [`Styled::superellipse`] uses (and [`crate::Window::paint_quad_with_smoothing`] takes):
+/// a superellipse of exponent 4 over 1.6 times the radius, close to Apple's continuous corners. After Plays (MIT).
+pub const SUPERELLIPSE_SMOOTHING: f32 = 0.6;
+
 /// A trait for elements that can be styled.
 /// Use this to opt-in to a utility CSS-like styling API.
 // gate on rust-analyzer so rust-analyzer never needs to expand this macro, it takes up to 10 seconds to expand due to inefficiencies in rust-analyzers proc-macro srv
@@ -754,6 +758,29 @@ pub trait Styled: Sized {
     /// (Apache-2.0). Drawn by the Metal renderer only ([`crate::Window::supports_backdrop_blur`]).
     fn backdrop_blur(mut self, radius: impl Into<crate::Pixels>) -> Self {
         self.style().backdrop_blur = Some(radius.into());
+        self
+    }
+
+    /// vulpine (FOX9-cb9e18): rounds every corner like `rounded`, but as a superellipse (a squircle, Apple's
+    /// continuous corner) rather than a circular arc: the curve starts with no curvature and spreads along more of
+    /// each side, so it meets them without a kink. A radius as large as the element allows still makes a circle or a
+    /// capsule. After Plays (MIT). Drawn by the Metal renderer; the wgpu and DirectX renderers draw `rounded`'s
+    /// circular corner.
+    fn superellipse(mut self, radius: impl Into<AbsoluteLength>) -> Self {
+        let radius = radius.into();
+        let corners = &mut self.style().corner_radii;
+        corners.top_left = Some(radius);
+        corners.top_right = Some(radius);
+        corners.bottom_right = Some(radius);
+        corners.bottom_left = Some(radius);
+        self.style().corner_smoothing = Some(SUPERELLIPSE_SMOOTHING);
+        self
+    }
+
+    /// vulpine (FOX9-cb9e18): sets how far the element's rounded corners are superellipses rather than circular
+    /// arcs, from 0 (circular, `rounded`'s) to 1; [`Styled::superellipse`] uses [`SUPERELLIPSE_SMOOTHING`].
+    fn corner_smoothing(mut self, smoothing: f32) -> Self {
+        self.style().corner_smoothing = Some(crate::fast::continuous::smoothing(smoothing));
         self
     }
 

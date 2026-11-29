@@ -216,6 +216,8 @@ fn paint(scene: &mut Scene, rng: &mut StdRng) -> Vec<Painted> {
                             content_mask,
                             corner_radii: Corners::default(),
                             tile: tile(id, AtlasTextureKind::Polychrome, texture),
+                            corner_smoothing: 0.,
+                            smoothing_pad: 0,
                         }),
                         Kind::Quad => unreachable!(),
                     }

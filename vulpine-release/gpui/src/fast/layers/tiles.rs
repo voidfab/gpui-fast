@@ -243,6 +243,8 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_hsla(&quad.border_color, hasher);
             hash_corners(&quad.corner_radii, hasher);
             hash_edges(&quad.border_widths, hasher);
+            // vulpine (FOX9-cb9e18)
+            hash_f32(quad.corner_smoothing, hasher);
         }
         Primitive::Path(path) => {
             hasher.write_u8(2);
@@ -289,6 +291,8 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_bounds(&sprite.bounds, hasher);
             hash_mask(&sprite.content_mask, tile, hasher);
             hash_corners(&sprite.corner_radii, hasher);
+            // vulpine (FOX9-cb9e18)
+            hash_f32(sprite.corner_smoothing, hasher);
             hash_tile(&sprite.tile, hasher);
             // Atlas sprites keep this struct padding at zero; a dynamic
             // texture's sprite carries its content version, so a refreshed

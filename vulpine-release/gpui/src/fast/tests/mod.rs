@@ -3,6 +3,8 @@
 
 mod a11y;
 mod cached_layout;
+// vulpine (FOX9-cb9e18)
+mod continuous;
 mod dependencies;
 mod dispatch;
 mod dynamic_textures;
