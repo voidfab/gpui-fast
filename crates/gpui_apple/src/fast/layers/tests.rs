@@ -566,6 +566,8 @@ fn tile_sprite(
                 size: device_size(TILE as i32, TILE as i32),
             },
         },
+        corner_smoothing: 0.,
+        smoothing_pad: 0,
     }
 }
 
@@ -773,6 +775,8 @@ fn add_content(
         content_mask: mask(clip),
         corner_radii: Corners::all(ScaledPixels(4.)),
         tile: image_tile(harness),
+        corner_smoothing: 0.,
+        smoothing_pad: 0,
     });
 }
 

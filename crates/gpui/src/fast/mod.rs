@@ -17,6 +17,8 @@
 pub(crate) mod a11y;
 pub(crate) mod app_borrow;
 pub(crate) mod composition;
+// vulpine (FOX9-cb9e18): continuous corners' CPU side.
+pub(crate) mod continuous;
 pub(crate) mod dependencies;
 pub(crate) mod dispatch;
 pub(crate) mod dynamic_textures;

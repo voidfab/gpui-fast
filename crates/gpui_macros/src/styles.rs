@@ -345,6 +345,7 @@ pub fn border_style_methods(input: TokenStream) -> TokenStream {
             quote! { AbsoluteLength },
             &border_style_prefix.fields,
             border_style_prefix.doc_string_prefix,
+            &quote! {},
         ));
 
         for border_style_suffix in border_suffixes() {
@@ -360,6 +361,7 @@ pub fn border_style_methods(input: TokenStream) -> TokenStream {
                     prefix = border_style_prefix.doc_string_prefix,
                     suffix = border_style_suffix.doc_string_suffix,
                 ),
+                &quote! {},
             ));
         }
     }
@@ -546,6 +548,7 @@ fn generate_box_style_methods(
             },
             &box_style_prefix.fields,
             box_style_prefix.doc_string_prefix,
+            &quote! {},
         ));
 
         for box_style_suffix in &suffixes {
@@ -562,6 +565,7 @@ fn generate_box_style_methods(
                         prefix = box_style_prefix.doc_string_prefix,
                         suffix = box_style_suffix.doc_string_suffix,
                     ),
+                    &quote! {},
                 ));
             }
 
@@ -578,6 +582,7 @@ fn generate_box_style_methods(
                         prefix = box_style_prefix.doc_string_prefix,
                         suffix = box_style_suffix.doc_string_suffix,
                     ),
+                    &quote! {},
                 ));
             }
         }
@@ -591,6 +596,8 @@ fn generate_methods() -> Vec<TokenStream2> {
     let mut methods =
         generate_box_style_methods(box_prefixes(), box_style_suffixes(), visibility.clone());
 
+    // vulpine (FOX9-cb9e18): a corner radius set after `superellipse` takes back the circular corner.
+    let reset_smoothing = quote! { style.corner_smoothing = Some(0.); };
     for corner_style_prefix in corner_prefixes() {
         methods.push(generate_custom_value_setter(
             visibility.clone(),
@@ -598,6 +605,7 @@ fn generate_methods() -> Vec<TokenStream2> {
             quote! { AbsoluteLength },
             &corner_style_prefix.fields,
             corner_style_prefix.doc_string_prefix,
+            &reset_smoothing,
         ));
 
         for corner_style_suffix in corner_suffixes() {
@@ -613,6 +621,7 @@ fn generate_methods() -> Vec<TokenStream2> {
                     prefix = corner_style_prefix.doc_string_prefix,
                     suffix = corner_style_suffix.doc_string_suffix,
                 ),
+                &reset_smoothing,
             ));
         }
     }
@@ -628,6 +637,7 @@ fn generate_predefined_setter(
     length_tokens: &TokenStream2,
     negate: bool,
     doc_string: &str,
+    after: &TokenStream2,
 ) -> TokenStream2 {
     let (negation_qualifier, negation_token) = if negate {
         ("_neg", quote! { - })
@@ -655,6 +665,7 @@ fn generate_predefined_setter(
         #visibility fn #method_name(mut self) -> Self {
             let style = self.style();
             #(#field_assignments)*
+            #after
             self
         }
     };
@@ -668,6 +679,7 @@ fn generate_custom_value_setter(
     length_type: TokenStream2,
     fields: &[TokenStream2],
     doc_string: &str,
+    after: &TokenStream2,
 ) -> TokenStream2 {
     let method_name = format_ident!("{}", prefix);
 
@@ -689,6 +701,7 @@ fn generate_custom_value_setter(
         #visibility fn #method_name(mut self, length: impl std::clone::Clone + Into<gpui::#length_type>) -> Self {
             let style = self.style();
             #(#field_assignments)*
+            #after
             self
         }
     };

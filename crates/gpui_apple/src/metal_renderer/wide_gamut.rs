@@ -308,6 +308,11 @@ fn half(bits: u16) -> f32 {
     f32::from_bits(value)
 }
 
+// vulpine (FOX9-ec9c60): over() of two clear colours, read back from a wide frame.
+#[cfg(test)]
+#[path = "wide_gamut_tests.rs"]
+mod over_tests;
+
 #[cfg(test)]
 mod tests {
     use super::half;

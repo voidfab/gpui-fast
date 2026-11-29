@@ -300,6 +300,8 @@ fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
                 border_color: Default::default(),
                 corner_radii: Default::default(),
                 border_widths: Default::default(),
+                corner_smoothing: 0.,
+                smoothing_pad: [0; 3],
             }),
             Kind::Shadow => scene.insert_primitive(gpui::Shadow {
                 order: 0,

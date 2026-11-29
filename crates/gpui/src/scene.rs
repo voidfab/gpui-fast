@@ -638,6 +638,13 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    /// vulpine (FOX9-cb9e18): how far the rounded corners are superellipses (continuous corners) rather than circular
+    /// arcs, from 0 (circular: drawn exactly as before) to 1. After Plays (MIT; see NOTICE): `squircle_corner` in the
+    /// Metal shaders. The wgpu and DirectX renderers draw circular corners.
+    pub corner_smoothing: f32,
+    /// vulpine (FOX9-cb9e18): padding to 44 words: the WebGL renderer reads a quad as whole texels of 4 words
+    /// (`load_quad` in `shaders_webgl.wgsl`).
+    pub smoothing_pad: [u32; 3],
 }
 
 impl From<Quad> for Primitive {
@@ -928,6 +935,10 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    /// vulpine (FOX9-cb9e18): how far the rounded corners are superellipses, as for [`Quad::corner_smoothing`].
+    pub corner_smoothing: f32,
+    /// vulpine (FOX9-cb9e18): padding to 8 bytes, as WGSL lays the struct out.
+    pub smoothing_pad: u32,
 }
 
 impl From<PolychromeSprite> for Primitive {

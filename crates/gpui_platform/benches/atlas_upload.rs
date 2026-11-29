@@ -245,6 +245,8 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             bounds,
             content_mask,
             corner_radii: Corners::default(),
+            corner_smoothing: 0.,
+            smoothing_pad: 0,
         }),
         AtlasTextureKind::Subpixel => unreachable!(),
     }

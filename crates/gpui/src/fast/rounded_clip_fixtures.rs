@@ -243,6 +243,8 @@ pub(super) fn tiled_scene(
                 gpui::size(gpui::DevicePixels(512), gpui::DevicePixels(512)),
             ),
         },
+        corner_smoothing: 0.,
+        smoothing_pad: 0,
     });
     scene.layers.frames.push(frame);
     scene.finish();

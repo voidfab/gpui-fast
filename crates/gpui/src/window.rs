@@ -5040,7 +5040,7 @@ impl Window {
     }
 
     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
-        let radii = &quad.corner_radii;
+        let radii = &crate::fast::continuous::corner_reach(quad);
         let widths = &quad.border_widths;
         let edge_radii = Edges {
             top: radii.top_left.max(radii.top_right),
@@ -5088,6 +5088,14 @@ impl Window {
     /// where the circular arcs meet. This will not display well when combined with dashed borders.
     /// Use `Corners::clamp_radii_for_quad_size` if the radii should fit within the bounds.
     pub fn paint_quad(&mut self, quad: PaintQuad) {
+        self.paint_quad_with_smoothing(quad, 0.);
+    }
+
+    /// vulpine (FOX9-cb9e18): [`Window::paint_quad`] with its rounded corners as far superellipses (continuous
+    /// corners) rather than circular arcs as `corner_smoothing` says, from 0 (circular) to 1;
+    /// [`crate::SUPERELLIPSE_SMOOTHING`] is the one [`crate::Styled::superellipse`] uses. After Plays (MIT). A
+    /// window method, not a [`PaintQuad`] field, so crates that build a `PaintQuad` by its fields keep building.
+    pub fn paint_quad_with_smoothing(&mut self, quad: PaintQuad, corner_smoothing: f32) {
         self.invalidator.debug_assert_paint();
 
         let opacity = self.element_opacity();
@@ -5102,6 +5110,8 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            corner_smoothing: crate::fast::continuous::smoothing(corner_smoothing),
+            smoothing_pad: [0; 3],
         };
 
         if !quad.background.is_transparent() {
@@ -5372,6 +5382,8 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
+                corner_smoothing: 0.,
+                smoothing_pad: 0,
             });
         }
         Ok(())
@@ -5455,6 +5467,30 @@ impl Window {
         bounds: Bounds<Pixels>,
         image_bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_with_smoothing(
+            bounds,
+            image_bounds,
+            corner_radii,
+            0.,
+            data,
+            frame_index,
+            grayscale,
+        )
+    }
+
+    /// vulpine (FOX9-cb9e18): [`Window::paint_image`] with its rounded corners as far superellipses as
+    /// `corner_smoothing` says, 0 (circular) to 1, as [`Window::paint_quad_with_smoothing`] draws them. After Plays (MIT).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_image_with_smoothing(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
         data: Arc<RenderImage>,
         frame_index: usize,
         grayscale: bool,
@@ -5544,6 +5580,8 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
+            corner_smoothing: crate::fast::continuous::smoothing(corner_smoothing),
+            smoothing_pad: 0,
         });
         Ok(())
     }

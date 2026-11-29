@@ -446,6 +446,8 @@ fn translation_moves_every_position_a_primitive_carries() {
         content_mask: mask,
         corner_radii: Default::default(),
         tile: atlas_tile(),
+        corner_smoothing: 0.,
+        smoothing_pad: 0,
     };
     let Primitive::PolychromeSprite(moved) = translate(poly.into()) else {
         unreachable!()
