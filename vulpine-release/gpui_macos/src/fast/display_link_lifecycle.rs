@@ -46,8 +46,9 @@ fn apply_action(
     action: OcclusionAction,
 ) {
     match (action, &state.frame_source) {
-        (OcclusionAction::PauseMetal, FrameSource::Metal(frames)) => frames.set_paused(true),
-        (OcclusionAction::ResumeMetal, FrameSource::Metal(frames)) => frames.set_paused(false),
+        // vulpine AIB1 (FOX9-53a849): hidden, not only paused, so the frame waker cannot resume it unseen.
+        (OcclusionAction::PauseMetal, FrameSource::Metal(frames)) => frames.set_hidden(true),
+        (OcclusionAction::ResumeMetal, FrameSource::Metal(frames)) => frames.set_hidden(false),
         (OcclusionAction::Start, _) => state.start_display_link(window_state),
         (OcclusionAction::Stop, _) => state.stop_display_link(),
         (OcclusionAction::None, _) => {}

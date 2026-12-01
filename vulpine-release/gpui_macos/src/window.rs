@@ -766,6 +766,25 @@ fn occlusion_visible(native_window: &NSWindow) -> bool {
             .contains(NSWindowOcclusionState::Visible)
 }
 
+/// vulpine AIB1 (FOX9-53a849): a wake that finds the Metal link held for a hidden window looks at the window again.
+/// The hold ends with the occlusion notification that shows the window, or a new link; should that notification be
+/// lost or come late, a window on screen would keep a held link and never draw. So a wake re-reads the occlusion state
+/// and resumes the link of a window that is in fact visible. A wake from inside a callback that holds the window's
+/// lock skips the look (the next wake takes it).
+fn heal_if_shown(metal_frames: &MetalFrames, state: &Mutex<MacWindowState>) {
+    if !metal_frames.is_hidden() {
+        return;
+    }
+    let Some(lock) = state.try_lock() else {
+        return;
+    };
+    let shown = occlusion_visible(lock.native_window());
+    drop(lock);
+    if shown {
+        metal_frames.set_hidden(false);
+    }
+}
+
 /// The display link is parked after this many frame requests in a row in which GPUI asked for no further frame (no
 /// dirty view, no next-frame callback). Two, so a draw's own follow-up request does not stop and restart the link.
 const PARK_AFTER_IDLE_FRAMES: u32 = 2;
@@ -2338,6 +2357,9 @@ impl PlatformWindow for MacWindow {
             // macOS 14+: the Metal link pauses itself while GPUI wants no frame (upstream's MetalFrames); waking
             // resumes it. The demand below restarts a link that is not running at all.
             if let Some(metal_frames) = metal_frames.as_ref().and_then(Weak::upgrade) {
+                if let Some(state) = window_state.upgrade() {
+                    heal_if_shown(&metal_frames, &state);
+                }
                 metal_frames.wake();
             }
             if !demand.parked.swap(false, Ordering::AcqRel) {
@@ -2493,6 +2515,7 @@ impl PlatformWindow for MacWindow {
     // a present, so a paused Metal link must resume here too.
     fn schedule_frame(&self) {
         if let Some(metal_frames) = &self.2 {
+            heal_if_shown(metal_frames, &self.0);
             metal_frames.wake();
         }
     }
