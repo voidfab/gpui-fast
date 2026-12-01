@@ -306,11 +306,32 @@ pub struct MetalFrames {
     source: RefCell<Option<MetalFrameSource>>,
     /// Whether GPUI asked for a frame since the current update began.
     woken: Cell<bool>,
+    /// vulpine AIB1 (FOX9-53a849): the window is hidden and its link paused for that (`set_hidden`). A wake while
+    /// hidden records the demand and resumes nothing: CoreAnimation hands a hidden layer no drawable, so a resumed
+    /// link fires on every vsync without ever reaching GPUI, and no update comes to pause it again until the window
+    /// shows. The occlusion notification that shows the window resumes it.
+    hidden: Cell<bool>,
 }
 
 impl MetalFrames {
     pub fn replace(&self, source: Option<MetalFrameSource>) {
+        // A link is started only for a window that shows (or is about to: a show intent), so a new one is not hidden.
+        if source.is_some() {
+            self.hidden.set(false);
+        }
         *self.source.borrow_mut() = source;
+    }
+
+    /// vulpine AIB1: the window was hidden (the link pauses, and stays paused whatever wakes it) or shown again (the
+    /// link resumes).
+    pub(crate) fn set_hidden(&self, hidden: bool) {
+        self.hidden.set(hidden);
+        self.set_paused(hidden);
+    }
+
+    /// vulpine AIB1: whether the link is held for a hidden window ([`Self::set_hidden`]).
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden.get()
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
@@ -323,6 +344,9 @@ impl MetalFrames {
 
     pub fn wake(&self) {
         self.woken.set(true);
+        if self.hidden.get() {
+            return;
+        }
         // A source being replaced starts unpaused, so skipping it is safe.
         if let Ok(source) = self.source.try_borrow()
             && let Some(source) = source.as_ref()
@@ -346,6 +370,7 @@ impl MetalFrames {
             "attached": self.is_attached(),
             "paused": paused,
             "woken": self.woken.get(),
+            "hidden": self.hidden.get(),
         })
     }
 
