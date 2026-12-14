@@ -461,6 +461,7 @@ mod tests {
     #[test]
     fn a_replayed_scene_keeps_the_painter_and_its_snapshot_alive() {
         let (handle, registration, reasons) = recording();
+        let painter = Arc::downgrade(&handle.state);
         let registry = GpuPainterRegistry::default();
         registry.register(registration);
         let mut scene = Scene::default();
@@ -473,9 +474,13 @@ mod tests {
         drop(scene);
         assert_eq!(replay.gpu_paints.len(), 1);
         assert!(weak.upgrade().is_some());
+        // The registration is weak: the replay alone keeps the painter alive, and the reset reaches it.
+        registry.reset(GpuResetReason::DeviceReplaced);
+        assert_eq!(*reasons.lock(), [GpuResetReason::DeviceReplaced]);
         replay.clear();
         assert!(weak.upgrade().is_none());
-        registry.reset(GpuResetReason::DeviceReplaced);
+        assert!(painter.upgrade().is_none());
+        // Gone with the replay, the painter is told nothing when the window goes.
         drop(registry);
         assert_eq!(*reasons.lock(), [GpuResetReason::DeviceReplaced]);
     }
