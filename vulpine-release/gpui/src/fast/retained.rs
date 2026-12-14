@@ -36,6 +36,16 @@ use std::{any::TypeId, cell::RefCell, mem, ops::Range, rc::Rc};
 pub(crate) fn begin_frame(window: &mut Window, cx: &App) {
     window.fast_layout.phase_times.begin();
     crate::fast::a11y::new_frame(window);
+    let font_generation = window.text_system.layout_index().font_generation;
+    if window
+        .retained_state
+        .font_generation
+        .replace(font_generation)
+        .is_some_and(|previous| previous != font_generation)
+    {
+        window.refreshing = true;
+        window.fast_layers.layers.clear();
+    }
     window.mark_changed_retained_views_dirty(cx);
 }
 
@@ -276,6 +286,10 @@ pub(crate) struct RetainedState {
     /// The focus of the input handler last given to the platform window, if
     /// one was. See [`note_restored_input_handler`].
     pub(crate) installed_input_focus: Option<Option<crate::FocusId>>,
+    /// The text system's font generation at the start of the last frame drawn.
+    /// When [`crate::TextSystem::add_fonts`] bumps it, retained subtrees and
+    /// scroll layers cannot be reused from earlier frames.
+    pub(crate) font_generation: Option<usize>,
 }
 
 impl RetainedState {
@@ -295,6 +309,7 @@ impl RetainedState {
             rendering_since: FxHashMap::default(),
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
+            font_generation: None,
         }
     }
 
@@ -605,10 +620,20 @@ impl Window {
         self.reusable_record(id, cx, true)
     }
 
+    /// Whether [`crate::TextSystem::add_fonts`] bumped `font_generation` after
+    /// this frame began, invalidating line layout ranges recorded earlier.
+    #[inline]
+    pub(crate) fn fonts_stale(&self) -> bool {
+        self.retained_state
+            .font_generation
+            .is_some_and(|generation| generation != self.text_system.layout_index().font_generation)
+    }
+
     fn reusable_record(&self, id: &GlobalElementId, cx: &App, cached: bool) -> Option<usize> {
         if self.refreshing
             || cx.has_active_drag()
             || crate::fast::a11y::stale(&self.a11y)
+            || self.fonts_stale()
             || self.is_inspector_picking(cx)
             || self.retained_state.dirty_subtrees.contains(id)
             || self.next_frame.retained.by_id.contains_key(id)
@@ -637,6 +662,7 @@ impl Window {
     pub(crate) fn retained_context_matches(&self, previous: usize, bounds: Bounds<Pixels>) -> bool {
         let context = &self.rendered_frame.retained.records[previous].context;
         !crate::fast::layers::paint::inside_layer(self)
+            && !self.fonts_stale()
             && context.bounds == bounds
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
@@ -768,8 +794,20 @@ impl Window {
 
         // The nested records can be shifted into this frame only if the copy
         // is what it was copied from, entry for entry.
-        let copied_whole = end == prepaint_range.end.shifted(&prepaint_range.start, &start);
-        debug_assert!(copied_whole, "a reused prepaint range changed length");
+        let expected = prepaint_range.end.shifted(&prepaint_range.start, &start);
+        let copied_whole = end == expected;
+        #[cfg(debug_assertions)]
+        {
+            let generation = end.line_layout_index.font_generation;
+            let fonts_changed = prepaint_range.start.line_layout_index.font_generation
+                != generation
+                || prepaint_range.end.line_layout_index.font_generation != generation
+                || start.line_layout_index.font_generation != generation;
+            debug_assert!(
+                copied_whole || prepaint_mismatch_explained(&end, &expected, fonts_changed),
+                "a reused prepaint range changed length"
+            );
+        }
         if copied_whole {
             crate::fast::layers::reuse::follow_prepaint(self, &prepaint_range, &start);
         }
@@ -846,8 +884,19 @@ impl Window {
         let start = self.paint_index();
         self.reuse_paint(source.clone());
         let end = self.paint_index();
-        let copied_whole = end == source.end.shifted(&source.start, &start);
-        debug_assert!(copied_whole, "a reused paint range changed length");
+        let expected = source.end.shifted(&source.start, &start);
+        let copied_whole = end == expected;
+        #[cfg(debug_assertions)]
+        {
+            let generation = end.line_layout_index.font_generation;
+            let fonts_changed = source.start.line_layout_index.font_generation != generation
+                || source.end.line_layout_index.font_generation != generation
+                || start.line_layout_index.font_generation != generation;
+            debug_assert!(
+                copied_whole || paint_mismatch_explained(&end, &expected, fonts_changed),
+                "a reused paint range changed length"
+            );
+        }
         if copied_whole {
             crate::fast::layers::reuse::follow_paint(self, &source, &start);
         }
@@ -1377,6 +1426,38 @@ pub(crate) fn finish_retained_frame(window: &mut Window) {
     window.next_frame.retained.finish_frame();
     crate::fast::layers::paint::finish_frame(window);
     crate::fast::layers::finish_frame(window);
+    if window.fonts_stale() {
+        window.fast_layers.layers.clear();
+        window.on_next_frame(|window, _| window.refresh());
+    }
+}
+
+#[cfg(debug_assertions)]
+fn prepaint_mismatch_explained(
+    actual: &PrepaintStateIndex,
+    expected: &PrepaintStateIndex,
+    fonts_changed: bool,
+) -> bool {
+    if !fonts_changed {
+        return false;
+    }
+    let mut normalized = actual.clone();
+    normalized.line_layout_index = expected.line_layout_index.clone();
+    normalized == *expected
+}
+
+#[cfg(debug_assertions)]
+fn paint_mismatch_explained(
+    actual: &PaintIndex,
+    expected: &PaintIndex,
+    fonts_changed: bool,
+) -> bool {
+    if !fonts_changed {
+        return false;
+    }
+    let mut normalized = actual.clone();
+    normalized.line_layout_index = expected.line_layout_index.clone();
+    normalized == *expected
 }
 
 // These reach into the window's layout state, for views drawn again at the
