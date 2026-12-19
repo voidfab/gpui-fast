@@ -203,7 +203,12 @@ impl MetalRenderer {
             self.update_path_intermediate_textures(size)?;
         }
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
-        #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+        #[cfg(any(
+            test,
+            feature = "bench-support",
+            feature = "test-support",
+            feature = "offscreen-image"
+        ))]
         {
             self.headless_render_target = None;
         }
@@ -212,7 +217,7 @@ impl MetalRenderer {
 }
 
 /// A frame read back from a wide-gamut target: linear rows of RGBA, the stored (sRGB-encoded, extended) values.
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 #[derive(Clone, Debug)]
 pub struct WideReadback {
     pub width: u32,
@@ -220,7 +225,7 @@ pub struct WideReadback {
     pub pixels: Vec<[f32; 4]>,
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 impl WideReadback {
     /// The stored value at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [f32; 4] {
@@ -228,19 +233,19 @@ impl WideReadback {
     }
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 static LAST_READBACK: parking_lot::Mutex<Option<WideReadback>> = parking_lot::Mutex::new(None);
 
 /// The last frame a headless wide-gamut renderer read back (`render_scene_to_image` hands GPUI an 8-bit picture,
 /// clipped to sRGB; this keeps the values it clipped). Taken once.
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 pub fn take_wide_readback() -> Option<WideReadback> {
     LAST_READBACK.lock().take()
 }
 
 /// Reads an `RGBA16Float` texture: keeps its values for [`take_wide_readback`] and returns them clipped to 8-bit
 /// sRGB, as the published readback returns its BGRA8 target.
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 pub(super) fn read_wide_texture(
     texture: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
 ) -> anyhow::Result<image::RgbaImage> {
@@ -285,7 +290,7 @@ pub(super) fn read_wide_texture(
 }
 
 /// An IEEE 754 half as an f32.
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 fn half(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exponent = ((bits >> 10) & 0x1f) as u32;

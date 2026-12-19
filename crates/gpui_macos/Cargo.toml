@@ -16,6 +16,9 @@ doctest = false
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "gpui_apple/bench-support"]
 test-support = ["gpui/test-support", "gpui_apple/test-support"]
+# vulpine (FOX9-96a77433, TRS51): a live, non-test caller reads a window's frame back as pixels
+# (`Window::render_to_image`), e.g. to draw a GPUI subtree as a texture in a 3D scene. Off unless a build asks.
+offscreen-image = ["gpui/offscreen-image", "gpui_apple/offscreen-image"]
 runtime_shaders = ["gpui_apple/runtime_shaders"]
 font-kit = ["gpui_apple/font-kit"]
 screen-capture = ["gpui/screen-capture", "dep:objc2-core-media", "dep:objc2-screen-capture-kit"]

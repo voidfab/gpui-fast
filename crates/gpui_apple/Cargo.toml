@@ -19,6 +19,9 @@ vulpine-effect = []
 default = []
 bench-support = ["gpui/bench-support"]
 test-support = ["gpui/test-support"]
+# vulpine (FOX9-96a77433, TRS51): a live, non-test caller reads a window's frame back as pixels
+# (`Window::render_to_image`), e.g. to draw a GPUI subtree as a texture in a 3D scene. Off unless a build asks.
+offscreen-image = ["gpui/offscreen-image"]
 runtime_shaders = []
 font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
 # Vendoring only, not for upstream (vulpine BT12): surface-bgra.patch stays off unless a build asks for it (the

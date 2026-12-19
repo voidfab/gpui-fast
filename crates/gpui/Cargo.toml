@@ -31,6 +31,9 @@ test-support = [
     "dep:web-time",
 ]
 bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+# vulpine (FOX9-96a77433, TRS51): a live, non-test caller reads a window's frame back as pixels
+# (`Window::render_to_image`), e.g. to draw a GPUI subtree as a texture in a 3D scene. Off unless a build asks.
+offscreen-image = []
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
