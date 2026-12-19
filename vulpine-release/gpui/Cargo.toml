@@ -22,6 +22,7 @@ include = ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md",
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = ["bench_metrics?/test-support", "collections/test-support", "http_client/test-support", "wayland", "x11", "proptest", "dep:futures-concurrency", "dep:postage", "dep:web-time"]
 bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
+offscreen-image = []
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
 leak-detection = []
