@@ -2118,6 +2118,11 @@ impl PlatformInputHandler {
         self
     }
 
+    /// The handler itself, for a call made with its window at hand ([`Window::with_input_handler`]).
+    pub(crate) fn handler_mut(&mut self) -> &mut dyn InputHandler {
+        &mut *self.handler
+    }
+
     /// Identifies the input field registered through [`Window::handle_input`].
     ///
     /// This identity survives adapter replacement during repaint. Backends can

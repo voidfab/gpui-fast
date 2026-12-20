@@ -131,6 +131,9 @@ pub(crate) struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
     pub platform_waker: Option<Rc<dyn Fn()>>,
+    /// Told each time the window goes from drawn to dirty ([`Window::on_invalidate`]), with their ids.
+    pub invalidate_listeners: Vec<(usize, Rc<dyn Fn()>)>,
+    pub next_invalidate_listener: usize,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -163,6 +166,8 @@ impl WindowInvalidator {
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
                 platform_waker: None,
+                invalidate_listeners: Vec::new(),
+                next_invalidate_listener: 0,
             })),
         }
     }
@@ -177,6 +182,7 @@ impl WindowInvalidator {
             let became_dirty = !inner.dirty;
             inner.dirty = true;
             let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+            let listeners = Self::listeners_if(&inner, became_dirty);
             #[cfg(feature = "profiler")]
             let window_id = inner.window_id;
             drop(inner);
@@ -187,6 +193,9 @@ impl WindowInvalidator {
             cx.push_effect(Effect::Notify { emitter: entity });
             if let Some(waker) = waker {
                 waker();
+            }
+            for listener in listeners {
+                listener();
             }
             true
         } else {
@@ -208,6 +217,7 @@ impl WindowInvalidator {
         #[cfg(feature = "profiler")]
         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner));
         let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+        let listeners = Self::listeners_if(&inner, became_dirty);
         #[cfg(feature = "profiler")]
         let window_id = inner.window_id;
         drop(inner);
@@ -218,6 +228,42 @@ impl WindowInvalidator {
         if let Some(waker) = waker {
             waker();
         }
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// The invalidate listeners to tell, when the window just became dirty (cloned out, so a listener runs with the
+    /// invalidator unborrowed).
+    fn listeners_if(inner: &WindowInvalidatorInner, became_dirty: bool) -> Vec<Rc<dyn Fn()>> {
+        if became_dirty && !inner.invalidate_listeners.is_empty() {
+            inner
+                .invalidate_listeners
+                .iter()
+                .map(|(_, listener)| listener.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Adds an invalidate listener ([`Window::on_invalidate`]); dropping the subscription removes it.
+    pub fn on_invalidate(&self, listener: Rc<dyn Fn()>) -> Subscription {
+        let id = {
+            let mut inner = self.inner.borrow_mut();
+            let id = post_inc(&mut inner.next_invalidate_listener);
+            inner.invalidate_listeners.push((id, listener));
+            id
+        };
+        let inner = Rc::downgrade(&self.inner);
+        Subscription::new(move || {
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .borrow_mut()
+                    .invalidate_listeners
+                    .retain(|(listener, _)| *listener != id);
+            }
+        })
     }
 
     pub fn set_platform_waker(&self, waker: Option<Rc<dyn Fn()>>) {
@@ -2697,6 +2743,37 @@ impl Window {
     /// Obtain a handle to the window that belongs to this context.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// Calls `listener` each time this window goes from drawn to dirty: a notify of any view it drew or of an entity
+    /// those views read, a [`Window::refresh`], an input that changed what it shows. Told once per change: a window
+    /// already dirty is not told again until it is drawn. The listener runs inside the update that dirtied the window,
+    /// so it must not reach the app; it schedules the work (a draw on the next turn). For a window that never reaches
+    /// the screen and is drawn by its host on demand (vulpine: a GPUI panel drawn into a 3D scene), where no display
+    /// link asks for frames. Dropping the subscription stops it.
+    pub fn on_invalidate(&self, listener: impl Fn() + 'static) -> Subscription {
+        self.invalidator.on_invalidate(Rc::new(listener))
+    }
+
+    /// Whether the window changed since it was last drawn.
+    pub fn is_dirty(&self) -> bool {
+        self.invalidator.is_dirty()
+    }
+
+    /// Runs `f` with the focused text input's handler (the one the platform's text input and IME talk to) and this
+    /// window, as the platform's own calls do. For a host that holds the OS keyboard and forwards typed text and IME
+    /// composition to a window that never reaches the screen: the host's own input handler calls this window's from
+    /// inside the host's update, where the [`PlatformInputHandler`]'s calls (which update the window themselves) cannot
+    /// run. `None` while no text input is focused.
+    pub fn with_input_handler<R>(
+        &mut self,
+        cx: &mut App,
+        f: impl FnOnce(&mut dyn InputHandler, &mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        let mut handler = self.platform_window.take_input_handler()?;
+        let result = f(handler.handler_mut(), self, cx);
+        self.platform_window.set_input_handler(handler);
+        Some(result)
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
@@ -8464,6 +8541,10 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
     }
 }
+
+#[cfg(test)]
+#[path = "window_invalidate_tests.rs"]
+mod invalidate_tests;
 
 #[cfg(test)]
 mod tests {
