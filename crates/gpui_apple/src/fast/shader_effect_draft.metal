@@ -1,18 +1,18 @@
-#ifndef STAGE
-#define STAGE 0
-#endif
 // vulpine (HFX29), not upstream: the draft look, the frame redrawn as ink lines on paper. Compiled after
 // shader_effect.metal, whose structs and clip coverage it uses, into a library of its own (shader_effect_draft.rs).
 //
 // The rule is vulpine-gpui-looks' `draft`, in the same whole numbers on 8-bit luma: read that file for the why of each
-// step. shader_effect_tests.rs holds the ink of a card to the CPU rule's.
+// step. shader_effect_tests.rs holds the ink of a card and of a real page to the CPU rule's.
 //
 // The rule asks whether a square of ink has the pixel in it, or a run that long: thousands of reads, if every pixel asks
 // all of it. But few pixels do (about one in eight of a page is ink), most of those are thin strokes that a run of a few
 // reads settles, and a square is found in rows of bits, four pixels to a gather. So:
-//   draft_luma, draft_tiles, draft_rings   the luma, and where the picture is too even to have ink
-//   draft_mark                             what each pixel is part of, the costly questions last
-//   vulpine_draft_fragment                 the ink, on the frame
+//   draft_luma     the picture's luma
+//   draft_tiles    of each tile, its darkest and lightest and its best runs from side to side; draft_rings the same of the
+//                  tiles about it: where the picture is too even to have ink, and where no run is long enough for a ground
+//   draft_small    the darkest and lightest of small tiles, which settle most squares
+//   draft_mark     what each pixel is part of, the costly questions last and only where the tiles leave them open
+//   vulpine_draft_fragment   the ink, on the frame
 
 constant int TILE = 16;
 constant int SMALL = 4;
@@ -348,7 +348,6 @@ fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e
   int lo = a.x;
   int hi = a.y;
   int here = whole(at(luma, p).r);
-  if (STAGE == 1) return uint(a.x + a.y + a.z);
   auto is_ground = [&](int body) { return body * 16 < faint || body * FAINT < hi - lo; };
   if (is_ground(max(here - lo, hi - here))) return GROUND;
   bool light = a.z < 8 * (lo + hi);
@@ -366,23 +365,19 @@ fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e
     if (!open) light = named;
   }
   int body = light ? here - lo : hi - here;
-  if (STAGE == 2) return uint(body);
   if (is_ground(body)) return GROUND;
   Ink ink = ink_from(luma, light, body + 2 * (light ? lo : 255 - hi));
   bool shape = ink.all_of(rings, max(p, 0) / TILE) || ink.square(small, p, r.reach + 1);
-  if (STAGE == 3) return uint(shape);
   if (!shape) {
     int side = (r.reach * 5 + 3) / 7 + 1;
     shape = (ink.corner(p, side) || ink.corner(p + int2(1, 0), side)) &&
             !(ink.stem(p, int2(1, 0), 3 * r.reach) || ink.stem(p, int2(0, 1), 3 * r.reach) ||
               ink.stem(p, int2(1, 1), 2 * r.reach) || ink.stem(p, int2(1, -1), 2 * r.reach));
   }
-  if (STAGE == 4) return uint(shape);
   if (shape) {
     if (body < HATCHED || !ink.cell(runs, p, r.reach)) return PAPER;
     return body >= FILLED ? SOLID : HATCH;
   }
-  if (STAGE == 5) return 1;
   if (body < HATCHED && ink.square(small, p, (r.reach + 1) / 2 + 1)) return PAPER;
   int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
   return STROKE + min(body * 255 / full, 255);

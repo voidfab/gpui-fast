@@ -503,39 +503,3 @@ fn draft_costs_beside_crt() -> Result<()> {
     }
     Ok(())
 }
-
-thread_local! { static LEFT_TO_RUN: Cell<usize> = const { Cell::new(usize::MAX) }; }
-pub(super) fn pass_runs() -> bool {
-    let n = LEFT_TO_RUN.get();
-    if n != usize::MAX && n > 0 { LEFT_TO_RUN.set(n - 1); }
-    n > 0
-}
-pub(super) fn passes_only() -> bool { LEFT_TO_RUN.get() != usize::MAX }
-
-#[test]
-#[ignore = "profile"]
-fn draft_pass_profile() -> Result<()> {
-    let names = std::env::var("VULPINE_DRAFT_COST")?;
-    let renderer = MetalRenderer::new_headless(Default::default())?;
-    for name in names.split(':') {
-        let page = image::open(name)?.into_rgb8();
-        let (width, height) = (page.width() as usize, page.height() as usize);
-        let mut bytes = bgra(&page);
-        let place = bounds(0, 0, width, height);
-        let rule = DRAWN[usize::from(name.contains("plain"))].1;
-        let look = Effect { values: draft_values(rule, PAPER, DARK_INK, 1.0), bounds: place, clip: place };
-        let mut before = 0.0;
-        for n in (0..=PROFILED).chain([usize::MAX]) {
-            let mut times = Vec::new();
-            for _ in 0..6 {
-                LEFT_TO_RUN.set(n);
-                times.push(frame(&renderer, (width, height), &mut bytes, &look)?.1);
-            }
-            times.sort_by(f64::total_cmp);
-            println!("profile {n}: {:.2} ms, this pass {:.2}", times[2], times[2] - before);
-            before = times[2];
-        }
-    }
-    Ok(())
-}
-const PROFILED: usize = 4;

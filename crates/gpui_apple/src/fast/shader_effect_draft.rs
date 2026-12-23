@@ -165,10 +165,6 @@ pub(super) fn encode(
     pass(2, &[&tiles[0], &tiles[1]])?;
     pass(3, &[&luma[0]])?;
     pass(4, &[&luma[0], &rings[0], &rings[1], &rings[2], &small[0]])?;
-    #[cfg(test)]
-    if super::tests::passes_only() {
-        return Ok(None);
-    }
     Ok(Some([luma[0].clone(), rings[0].clone(), marks[0].clone()]))
 }
 
@@ -180,10 +176,6 @@ fn draw(
     into: &[Map],
     from: &[&ProtocolObject<dyn MTLTexture>],
 ) -> Result<()> {
-    #[cfg(test)]
-    if !super::tests::pass_runs() {
-        return Ok(());
-    }
     let descriptor = MTLRenderPassDescriptor::new();
     for (index, map) in into.iter().enumerate() {
         // SAFETY: a pass draws into three at most, within the render pass's color attachment array.
