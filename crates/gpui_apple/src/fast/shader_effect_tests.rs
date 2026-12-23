@@ -806,7 +806,7 @@ fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
                 strips < 600,
                 "{empty} empty, drawing {sheet}: {strips} strips"
             );
-            pace.seen = true;
+            pace.through();
         }
     }
 }

@@ -202,15 +202,15 @@ pub fn draft_wants() -> DraftWants {
 
 /// The most a strip may weigh (`draft_weigh`'s weight): less at once after one that took too long, more by and by after
 /// short ones. The clock of a GPU changes under it, so it is steered by the last strips and is no constant. A weight is worth
-/// five times more GPU in one part of a page than in another, so what the dearest took of late bounds it as well, and until
-/// a whole drawing has been seen the strips are small.
+/// five times more GPU in one part of a page than in another, so the dearest part of this drawing and of the one before
+/// bounds it as well, and in the first drawing the strips are small.
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     most: Option<f32>,
-    /// The most ms that a unit of weight took, fading.
+    /// The most ms that a unit of weight took in this drawing.
     dearest: f32,
-    /// A drawing has been drawn to its end.
-    pub(super) seen: bool,
+    /// The same of the drawing before.
+    before: Option<f32>,
 }
 
 impl Pace {
@@ -218,7 +218,7 @@ impl Pace {
     pub(super) fn strip(&mut self, whole: u32) -> u32 {
         let small = whole as f32 / 200.0;
         let most = self.most.get_or_insert(small);
-        if !self.seen {
+        if self.before.is_none() {
             *most = most.min(small);
         }
         *most as u32
@@ -232,7 +232,8 @@ impl Pace {
             return;
         }
         let weight = weight as f32;
-        self.dearest = (self.dearest * 0.995).max(ms / weight);
+        self.dearest = self.dearest.max(ms / weight);
+        let dearest = self.dearest.max(self.before.unwrap_or(0.0));
         let aim = weight * STRIP_MS / ms;
         if ms > STRIP_MS {
             // Not below a third at once: one slow strip may be another app's work on the GPU.
@@ -241,7 +242,12 @@ impl Pace {
             // A strip that ended with its picture says nothing of a full one.
             *most = most.max(aim.min(*most * 1.5));
         }
-        *most = most.min(1.5 * STRIP_MS / self.dearest).max(1.0);
+        *most = most.min(1.5 * STRIP_MS / dearest).max(1.0);
+    }
+
+    /// A drawing is through.
+    pub(super) fn through(&mut self) {
+        self.before = Some(std::mem::take(&mut self.dearest));
     }
 }
 
@@ -679,7 +685,7 @@ impl Plate {
         if work.done == STEPS.len() * rows.len() {
             // The command buffers keep what they still read.
             self.work = None;
-            lock(&pace).seen = true;
+            lock(pace).through();
         }
         Ok(())
     }
