@@ -489,6 +489,9 @@ impl Scene {
             && self.subpixel_sprites.is_empty()
             && self.polychrome_sprites.is_empty()
             && self.surfaces.is_empty()
+            // vulpine (FOX9-17c52e97): these two draw on their own as well
+            && self.gpu_paints.is_empty()
+            && self.backdrop_blur_rects.is_empty()
     }
 
     /// Replays a range as a self-contained scene, restoring any layers that
