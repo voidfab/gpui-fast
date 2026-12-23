@@ -109,6 +109,16 @@ impl DynamicTexture {
         allocate(size, TextureSource::Gpu, |_| Ok(()))
     }
 
+    /// vulpine (FOX9-590bf39a): [`crate::Window::create_dynamic_texture`] with no window, on any thread: the copy of a
+    /// page of pixels takes milliseconds, which a background thread has and a frame does not.
+    pub fn new_uploaded(
+        size: crate::Size<DevicePixels>,
+        bytes: &[u8],
+        bytes_per_row: u32,
+    ) -> Result<Self> {
+        create(size, bytes, bytes_per_row)
+    }
+
     /// Releases the texture without requiring a live window, for example
     /// when the producer is dropped. Other copies of the handle become stale.
     /// Releasing an already removed texture has no effect.

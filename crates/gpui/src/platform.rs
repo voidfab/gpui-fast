@@ -1514,7 +1514,19 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// vulpine (FOX9-590bf39a): [`Self::render_to_image`] without its wait. The scene is drawn and handed to the GPU
+    /// here; the returned [`ImageLater`] waits for it and copies its pixels, on whatever thread it is called.
+    #[cfg(any(test, feature = "test-support", feature = "offscreen-image"))]
+    fn render_to_image_later(&self, _scene: &Scene) -> Result<ImageLater> {
+        anyhow::bail!("render_to_image_later not implemented for this platform")
+    }
 }
+
+/// vulpine (FOX9-590bf39a): a frame the GPU has been handed; calling it waits for the frame and returns its pixels. Call
+/// it off the main thread.
+#[cfg(any(test, feature = "test-support", feature = "bench-support", feature = "offscreen-image"))]
+pub type ImageLater = Box<dyn FnOnce() -> Result<RgbaImage> + Send>;
 
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -1525,6 +1537,17 @@ pub trait PlatformHeadlessRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage>;
+
+    /// vulpine (FOX9-590bf39a): [`Self::render_scene_to_image`] without its wait. A renderer that cannot tell the two
+    /// apart draws and waits here.
+    fn render_scene_to_image_later(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<ImageLater> {
+        let image = self.render_scene_to_image(scene, size)?;
+        Ok(Box::new(move || Ok(image)))
+    }
 
     /// Render a scene to an offscreen target without reading the result back.
     ///

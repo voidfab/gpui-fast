@@ -794,6 +794,12 @@ impl MetalRenderer {
     /// use `render_scene_to_image()` instead.
     #[cfg(any(test, feature = "test-support", feature = "offscreen-image"))]
     pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+        self.render_to_image_later(scene)?()
+    }
+
+    /// vulpine (FOX9-590bf39a): [`Self::render_to_image`] without its wait; the returned closure waits and copies.
+    #[cfg(any(test, feature = "test-support", feature = "offscreen-image"))]
+    pub fn render_to_image_later(&mut self, scene: &Scene) -> Result<gpui::ImageLater> {
         self.follow_wide_gamut();
         let layer = self
             .layer
@@ -823,6 +829,21 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage> {
+        self.render_scene_to_image_later(scene, size)?()
+    }
+
+    /// vulpine (FOX9-590bf39a): [`Self::render_scene_to_image`] without its wait; the returned closure waits and copies.
+    #[cfg(any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "offscreen-image"
+    ))]
+    pub fn render_scene_to_image_later(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<gpui::ImageLater> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
         }
@@ -836,15 +857,19 @@ impl MetalRenderer {
         })
     }
 
-    /// Renders a scene into a new offscreen texture of `size` and reads it
-    /// back, without presenting anything.
+    /// Renders a scene into a new offscreen texture of `size`, without presenting anything. The returned closure
+    /// waits for the GPU and reads the texture back.
     #[cfg(any(
         test,
         feature = "bench-support",
         feature = "test-support",
         feature = "offscreen-image"
     ))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+    fn render_offscreen(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<gpui::ImageLater> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -884,9 +909,11 @@ impl MetalRenderer {
         }
 
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-
-        read_texture_to_image(&target_texture)
+        let submitted = Submitted {
+            command_buffer,
+            target_texture,
+        };
+        Ok(Box::new(move || submitted.read()))
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -1726,6 +1753,30 @@ pub(crate) fn new_command_encoder_for_texture(
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
+/// vulpine (FOX9-590bf39a): an offscreen frame the GPU has been handed, and the texture it draws into.
+struct Submitted {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    target_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+// SAFETY: the command buffer is committed, so nothing encodes into it any more, and Metal lets any thread wait for a
+// committed buffer. The texture is this frame's own: nobody else holds it, and it is read only after the wait.
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
+unsafe impl Send for Submitted {}
+
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
+impl Submitted {
+    /// Waits for the frame and copies its pixels.
+    fn read(self) -> Result<RgbaImage> {
+        // The thread this runs on may have no autorelease pool of its own.
+        objc2::rc::autoreleasepool(|_| {
+            self.command_buffer.waitUntilCompleted();
+            read_texture_to_image(&self.target_texture)
+        })
+    }
+}
+
+#[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "offscreen-image"))]
 fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
     if texture.pixelFormat() == WIDE_FORMAT {
         return wide_gamut::read_wide_texture(texture);
@@ -2122,6 +2173,14 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         self.renderer.render_scene_to_image(scene, size)
     }
 
+    fn render_scene_to_image_later(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<gpui::ImageLater> {
+        self.renderer.render_scene_to_image_later(scene, size)
+    }
+
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.renderer.render_scene(scene, size)
     }
@@ -2192,6 +2251,52 @@ mod tests {
             assert!(renderer.path_intermediate_msaa_texture.is_none());
             renderer.update_path_intermediate_textures(initial_size)?;
             assert!(renderer.path_intermediate_texture.is_some());
+        }
+        Ok(())
+    }
+
+    /// The pixels read later, on another thread and after another frame was drawn, are the ones read at once.
+    #[test]
+    fn an_image_read_later_is_the_one_read_at_once() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let side = size(DevicePixels(64), DevicePixels(64));
+        let scene = |hue: f32| {
+            let mut scene = Scene::default();
+            let bounds = Bounds::new(
+                point(ScaledPixels::from(8.), ScaledPixels::from(8.)),
+                size(ScaledPixels::from(40.), ScaledPixels::from(24.)),
+            );
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::hsla(hue, 1., 0.5, 1.).into(),
+                ..Default::default()
+            });
+            scene.finish();
+            scene
+        };
+        let (red, blue) = (scene(0.), scene(0.66));
+        let at_once = renderer.render_scene_to_image(&red, side)?;
+        let later = renderer.render_scene_to_image_later(&red, side)?;
+        let other = renderer.render_scene_to_image(&blue, side)?;
+        let read = std::thread::spawn(later)
+            .join()
+            .expect("the reading thread")?;
+        assert_eq!(read, at_once);
+        assert_ne!(other, at_once);
+
+        // Two frames in flight, collected in either order: neither draws from the other's buffers or texture.
+        for last_first in [false, true] {
+            let first = renderer.render_scene_to_image_later(&red, side)?;
+            let second = renderer.render_scene_to_image_later(&blue, side)?;
+            let (first, second) = if last_first {
+                let second = second()?;
+                (first()?, second)
+            } else {
+                (first()?, second()?)
+            };
+            assert_eq!(first, at_once, "the first frame, last first: {last_first}");
+            assert_eq!(second, other, "the second frame, last first: {last_first}");
         }
         Ok(())
     }

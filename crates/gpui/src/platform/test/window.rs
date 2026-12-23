@@ -609,6 +609,17 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image_later(&self, scene: &Scene) -> anyhow::Result<crate::ImageLater> {
+        let scale_factor = self.scale_factor();
+        let mut state = self.0.lock();
+        let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
+        let Some(renderer) = &mut state.renderer else {
+            anyhow::bail!("render_to_image_later not available: no HeadlessRenderer configured")
+        };
+        renderer.render_scene_to_image_later(scene, device_size)
+    }
+
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         Some(self)
     }

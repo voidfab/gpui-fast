@@ -2798,6 +2798,11 @@ impl PlatformWindow for MacWindow {
         this.renderer.render_to_image(scene)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "offscreen-image"))]
+    fn render_to_image_later(&self, scene: &gpui::Scene) -> Result<gpui::ImageLater> {
+        self.0.lock().renderer.render_to_image_later(scene)
+    }
+
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let mut lock = self.0.lock();
 
