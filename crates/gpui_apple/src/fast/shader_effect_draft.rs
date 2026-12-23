@@ -205,17 +205,17 @@ pub fn draft_wants() -> DraftWants {
 /// five times more GPU in one part of a page than in another, so what the dearest took of late bounds it as well, and until
 /// a whole drawing has been seen the strips are small.
 #[derive(Debug, Default)]
-struct Pace {
+pub(super) struct Pace {
     most: Option<f32>,
     /// The most ms that a unit of weight took, fading.
     dearest: f32,
     /// A drawing has been drawn to its end.
-    seen: bool,
+    pub(super) seen: bool,
 }
 
 impl Pace {
     /// The most a strip of a picture that weighs `whole` may.
-    fn strip(&mut self, whole: u32) -> u32 {
+    pub(super) fn strip(&mut self, whole: u32) -> u32 {
         let small = whole as f32 / 200.0;
         let most = self.most.get_or_insert(small);
         if !self.seen {
@@ -224,7 +224,7 @@ impl Pace {
         *most as u32
     }
 
-    fn took(&mut self, ms: f32, weight: u32) {
+    pub(super) fn took(&mut self, ms: f32, weight: u32) {
         let (Some(most), true) = (&mut self.most, weight > 0) else {
             return;
         };

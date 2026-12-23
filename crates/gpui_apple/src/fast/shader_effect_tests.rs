@@ -780,6 +780,37 @@ fn draft_without_a_line_comes_whole() -> Result<()> {
     Ok(())
 }
 
+/// A pen that comes from an empty part of a page to a full one, where a unit of weight takes five times the GPU (as on the
+/// magic page: 0.4 and 2 ms a million): no strip takes over 5 ms, in the first drawing as in those after it, whatever part of
+/// the page is empty.
+#[test]
+fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
+    let whole = 400_000_000u32;
+    for empty in [0.05, 0.3, 0.6, 0.9] {
+        let mut pace = super::draft::Pace::default();
+        for sheet in 0..4 {
+            let (mut done, mut strips) = (0u32, 0);
+            while done < whole {
+                // the pen's own speed at 60 frames a second
+                let weight = pace.strip(whole).min(whole / 78).min(whole - done);
+                let full = f64::from(done) >= f64::from(whole) * empty;
+                let ms = weight as f32 * if full { 2e-6 } else { 0.4e-6 };
+                assert!(
+                    ms <= 5.0,
+                    "{empty} empty, drawing {sheet}: a strip of {ms} ms"
+                );
+                pace.took(ms, weight);
+                (done, strips) = (done + weight, strips + 1);
+            }
+            assert!(
+                strips < 600,
+                "{empty} empty, drawing {sheet}: {strips} strips"
+            );
+            pace.seen = true;
+        }
+    }
+}
+
 /// Runs a frame and waits for the rest of a 120th of a second.
 fn paced<T>(run: impl FnOnce() -> T) -> T {
     let began = Instant::now();
