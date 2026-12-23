@@ -1,11 +1,22 @@
+// Modified by Longbridge for gpui-fast.
 // vulpine (HFX29), not upstream: the draft look, the frame redrawn as ink lines on paper. Compiled after
-// shader_effect.metal (shader_effect.rs joins the two), with a fragment function and a pipeline of its own, so the other
-// looks' code is as it was.
+// shader_effect.metal, whose structs and clip coverage it uses, into a library of its own (shader_effect_draft.rs).
 //
-// The rule is vulpine-gpui-looks' `draft`, function for function and in the same whole numbers on 8-bit luma: read that
-// file for the why of each step. shader_effect_draft_tests.rs holds the ink of a card to the CPU rule's.
+// The rule is vulpine-gpui-looks' `draft`, in the same whole numbers on 8-bit luma: read that file for the why of each
+// step. shader_effect_tests.rs holds the ink of a card and of a real page to the CPU rule's.
+//
+// The rule asks whether a square of ink has the pixel in it, or a run that long: thousands of reads, if every pixel asks
+// all of it. But few pixels do (about one in eight of a page is ink), most of those are thin strokes that a run of a few
+// reads settles, and a square is found in rows of bits, four pixels to a gather. So:
+//   draft_luma     the picture's luma
+//   draft_tiles    of each tile, its darkest and lightest and its best runs from side to side; draft_rings the same of the
+//                  tiles about it: where the picture is too even to have ink, and where no run is long enough for a ground
+//   draft_small    the darkest and lightest of small tiles, which settle most squares
+//   draft_mark     what each pixel is part of, the costly questions last and only where the tiles leave them open
+//   vulpine_draft_fragment   the ink, on the frame
 
-constant int REACH_MAX = 12;
+constant int TILE = 16;
+constant int SMALL = 4;
 constant int FULL_STROKE = 96;
 constant int FAINT = 4;
 constant int HATCHED = 52;
@@ -24,147 +35,370 @@ constant int2 NEAR[16] = {
 };
 constant int2 SIDES[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
 
-// A side of a level: the places where `way * 2 * luma >= bar`.
-struct Side {
-  int way;
-  int bar;
+typedef texture2d<float> Map;
+
+constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+// `Effect::uniforms` has checked the ranges: look is kind, mix, threshold, shade; tone is line width, ground's tone, reach,
+// hatch; ground is the paper and `around`; crt is the ink.
+struct Rule {
+  int threshold, shade, width, tone, reach, hatch, around;
 };
 
-struct Draft {
-  texture2d<float> copy;
-  int2 size;
-  int threshold;
-  int width;
-  int reach;
-  int around;
-  int hatch;
-  int shade;
-  int tone;  // the ground's: 0 any, 1 dark, 2 light
+static Rule rule_of(constant VulpineEffect &e) {
+  return Rule{int(e.look.z), int(e.look.w), int(e.tone.x),  int(e.tone.y),
+              int(e.tone.z), int(e.tone.w), int(e.ground.w)};
+}
 
-  // The luma at a place of the copy, its own rim past it.
-  int at(int2 p) const {
-    float3 c = copy.read(uint2(clamp(p, int2(0), size - 1)), 0).rgb;
-    int3 v = int3(round(clamp(c, 0.0f, 1.0f) * 255.0f));
-    return (54 * v.r + 183 * v.g + 19 * v.b) >> 8;
+static float4 at(Map map, int2 p) {
+  return map.read(uint2(clamp(p, int2(0), int2(map.get_width(), map.get_height()) - 1)), 0);
+}
+
+static int whole(float v) { return int(round(v * 255.0f)); }
+
+vertex EffectVertex draft_pass_vertex(uint id [[vertex_id]]) {
+  return EffectVertex{float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0)};
+}
+
+fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]]) {
+  int2 p = int2(in.position.xy);
+  int3 v = int3(round(clamp(copy.read(uint2(p), 0).rgb, 0.0f, 1.0f) * 255.0f));
+  return float((54 * v.r + 183 * v.g + 19 * v.b) >> 8) / 255.0f;
+}
+
+// A tile's darkest and lightest (ends), and its best level run and upright run from side to side: the lightest that a line
+// of it is all over (x, z), and the darkest (y, w).
+struct Tile {
+  float2 ends [[color(0)]];
+  float4 runs [[color(1)]];
+};
+
+fragment Tile draft_tiles(EffectVertex in [[stage_in]], Map luma [[texture(0)]]) {
+  int2 from = int2(in.position.xy) * TILE;
+  float2 down[TILE];
+  for (int x = 0; x < TILE; ++x) down[x] = float2(1.0, 0.0);
+  Tile out = {float2(1.0, 0.0), float4(0.0, 1.0, 0.0, 1.0)};
+  for (int y = 0; y < TILE; ++y) {
+    float2 across = float2(1.0, 0.0);
+    for (int x = 0; x < TILE; ++x) {
+      float v = at(luma, from + int2(x, y)).r;
+      across = float2(min(across.x, v), max(across.y, v));
+      down[x] = float2(min(down[x].x, v), max(down[x].y, v));
+    }
+    out.ends = float2(min(out.ends.x, across.x), max(out.ends.y, across.y));
+    out.runs.xy = float2(max(out.runs.x, across.x), min(out.runs.y, across.y));
   }
+  for (int x = 0; x < TILE; ++x) out.runs.zw = float2(max(out.runs.z, down[x].x), min(out.runs.w, down[x].y));
+  return out;
+}
 
-  bool steep(int2 p) const {
-    int tl = at(p + int2(-1, -1)), tr = at(p + int2(1, -1));
-    int bl = at(p + int2(-1, 1)), br = at(p + int2(1, 1));
-    int gx = tr + 2 * at(p + int2(1, 0)) + br - tl - 2 * at(p + int2(-1, 0)) - bl;
-    int gy = bl + 2 * at(p + int2(0, 1)) + br - tl - 2 * at(p + int2(0, -1)) - tr;
-    return abs(gx) + abs(gy) >= threshold;
+// The darkest and the lightest of a small tile.
+fragment float2 draft_small(EffectVertex in [[stage_in]], Map luma [[texture(0)]]) {
+  float2 unit = 1.0f / float2(luma.get_width(), luma.get_height());
+  int2 from = int2(in.position.xy) * SMALL;
+  float2 ends = float2(1.0, 0.0);
+  for (int k = 0; k < 4; ++k) {
+    float4 four = luma.gather(edge, float2(from + 2 * int2(k % 2, k / 2) + 1) * unit);
+    ends = float2(min(ends.x, min(min(four.x, four.y), min(four.z, four.w))),
+                  max(ends.y, max(max(four.x, four.y), max(four.z, four.w))));
   }
+  return ends;
+}
 
-  bool on(Side s, int2 p) const { return s.way * 2 * at(p) >= s.bar; }
+// What the tiles near one hold: `ends` of it and the tiles beside it, which is all a pixel of it can read of the near
+// places, and its own (zw); the best runs that a cell test at a pixel of it can meet, and those that one at any of the near
+// places can.
+struct Rings {
+  float4 ends [[color(0)]];
+  float4 runs [[color(1)]];
+  float4 near_runs [[color(2)]];
+};
 
-  // How many places on from `p` by `step` are on the side, at most `most`.
-  int run(Side s, int2 p, int2 step, int most) const {
+// The best runs of the tiles out to `out` along the runs and `side` across them. Past the picture its rim goes on for ever,
+// which no tile holds: near it any run may be.
+static float4 best(Map runs, int2 p, int out, int side) {
+  int most = max(out, side);
+  if (any(p < most) || any(p + most >= int2(runs.get_width(), runs.get_height()))) return float4(1.0, 0.0, 1.0, 0.0);
+  float4 b = float4(0.0, 1.0, 0.0, 1.0);
+  for (int i = -out; i <= out; ++i) {
+    for (int j = -side; j <= side; ++j) {
+      float2 level = at(runs, p + int2(i, j)).rg;
+      float2 upright = at(runs, p + int2(j, i)).ba;
+      b = float4(max(b.x, level.x), min(b.y, level.y), max(b.z, upright.x), min(b.w, upright.y));
+    }
+  }
+  return b;
+}
+
+fragment Rings draft_rings(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
+                           Map tiles [[texture(0)]], Map runs [[texture(1)]]) {
+  int2 p = int2(in.position.xy);
+  Rule r = rule_of(e);
+  float2 own = at(tiles, p).rg;
+  float2 ends = own;
+  for (int k = 0; k < 9; ++k) {
+    float2 v = at(tiles, p + int2(k % 3, k / 3) - 1).rg;
+    ends = float2(min(ends.x, v.x), max(ends.y, v.y));
+  }
+  // A cell test walks two reaches across the runs; the near places are `around` away at the most.
+  int walk = (2 * r.reach + TILE - 1) / TILE;
+  int away = (r.around + TILE - 1) / TILE;
+  int both = (2 * r.reach + r.around + TILE - 1) / TILE;
+  return Rings{float4(ends, own), best(runs, p, 1, walk), best(runs, p, 1 + away, both)};
+}
+
+
+// Ink at one level: the places as light as that (sign 1), or as dark (sign -1).
+struct Ink {
+  Map luma;
+  float sign;
+  float bar;
+
+  bool on(int2 p) const { return sign * at(luma, p).r >= bar; }
+
+  // How far it is ink from `p` along `step`, `most` at the most. `p` itself is not asked.
+  int run(int2 p, int2 step, int most) const {
     int n = 0;
-    while (n < most && on(s, p + (n + 1) * step)) ++n;
+    while (n < most && on(p + (n + 1) * step)) ++n;
     return n;
   }
 
-  // A square wider than the reach with `p` in it, its rows along `across` and its columns along `down`.
-  bool wide(Side s, int2 p, int2 across, int2 down, int reach) const {
-    int2 runs[2][REACH_MAX + 1];
-    for (int half_ = 0; half_ < 2; ++half_) {
-      for (int k = 0; k <= REACH_MAX; ++k) runs[half_][k] = int2(-1);
-      int2 least = int2(reach);
-      for (int k = 0; k <= reach; ++k) {
-        int2 q = p + (half_ == 0 ? -k : k) * down;
-        if (!on(s, q)) break;
-        least.x = run(s, q, -across, least.x);
-        least.y = run(s, q, across, least.y);
-        runs[half_][k] = least;
+  // A run of more than `most` has `p` in it.
+  bool stem(int2 p, int2 step, int most) const {
+    int one = run(p, step, most);
+    return one >= most || one + run(p, -step, most - one) >= most;
+  }
+
+  // Which of `n` places along `step` from `p` are ink, the first the lowest bit; and of the line below them.
+  uint2 pair_of_rows(int2 p, int n) const {
+    float2 unit = 1.0f / float2(luma.get_width(), luma.get_height());
+    uint2 rows = 0;
+    for (int x = 0; x < n; x += 2) {
+      // a gather is the texels (0, 1), (1, 1), (1, 0), (0, 0)
+      float4 four = luma.gather(edge, float2(p + int2(x + 1, 1)) * unit);
+      uint4 on = uint4(sign * four >= bar);
+      rows |= uint2(on.w | on.z << 1, on.x | on.y << 1) << x;
+    }
+    return rows;
+  }
+
+  // A square of ink `side` wide has `p`, which is ink, in it. Every row of such a square has a place over or under `p`, so
+  // only the rows its upright run goes through are read, as far as its level run goes.
+  bool square(int2 p, int side) const {
+    int far = side - 1;
+    int left = run(p, int2(-1, 0), far);
+    int across = left + run(p, int2(1, 0), far) + 1;
+    if (across < side) return false;
+    int up = run(p, int2(0, -1), far);
+    int tall = up + run(p, int2(0, 1), far) + 1;
+    if (tall < side) return false;
+    uint keep = (1u << across) - 1;
+    uint rows[26];
+    for (int y = 0; y < tall; y += 2) {
+      uint2 two = pair_of_rows(p + int2(-left, y - up), across) & keep;
+      rows[y] = two.x;
+      rows[y + 1] = two.y;
+    }
+    return holds(rows, tall, side);
+  }
+
+  // The same, asked first of the small tiles: `side` places hold (side - 3) / 4 whole ones wherever they lie, so where no
+  // square of so many is ink there is none, and where one of as many as cover `side` is, over `p`, there is.
+  bool square(Map small, int2 p, int side) const {
+    int inside = (side - SMALL + 1) / SMALL;
+    int over = (side + SMALL - 1) / SMALL;
+    int2 size = int2(small.get_width(), small.get_height());
+    int2 from = (p >> 2) - 3;
+    if (inside < 1 || any(from < 0) || any(from + 8 > size)) return square(p, side);
+    float2 unit = 1.0f / float2(size);
+    uint rows[8];
+    for (int y = 0; y < 8; y += 2) {
+      uint2 two = 0;
+      for (int x = 0; x < 8; x += 2) {
+        float2 place = float2(from + int2(x + 1, y + 1)) * unit;
+        float4 four = sign > 0.0f ? small.gather(edge, place, int2(0), component::x)
+                                  : small.gather(edge, place, int2(0), component::y);
+        uint4 on = uint4(sign * four >= bar);
+        two |= uint2(on.w | on.z << 1, on.x | on.y << 1) << x;
       }
+      rows[y] = two.x;
+      rows[y + 1] = two.y;
     }
-    for (int up = 0; up <= reach; ++up) {
-      int2 a = runs[0][up];
-      int2 b = runs[1][reach - up];
-      if (a.x >= 0 && b.x >= 0 && min(a.x, b.x) + min(a.y, b.y) >= reach) return true;
+    // the small tile of `p` is the fourth of the eight
+    bool some = false;
+    bool sure = false;
+    for (int y = 0; y < 8; ++y) {
+      uint few = 0xff, many = y <= 3 && y + over > 3 ? 0xf : 0;
+      for (int k = 0; k < over; ++k) {
+        uint row = y + k < 8 ? rows[y + k] : 0;
+        for (int x = 0; x < over; ++x) {
+          if (k < inside && x < inside) few &= row >> x;
+          many &= row >> x;
+        }
+      }
+      some = some || few != 0;
+      sure = sure || (many & (0xfu << (4 - over))) != 0;
     }
-    return false;
+    return sure || (some && square(p, side));
   }
 
-  bool narrow(Side s, int2 p, int2 axis) const {
-    int most = 3 * reach;
-    int one = run(s, p, axis, most);
-    return 1 + one + run(s, p, -axis, most) <= most;
+  // The same of a square on its corner, the rows along one diagonal and the columns along the other.
+  bool corner(int2 p, int side) const {
+    int2 rising = int2(1, -1), falling = int2(1, 1);
+    int far = side - 1;
+    if (!on(p)) return false;
+    int left = run(p, -rising, far);
+    int wide = left + run(p, rising, far) + 1;
+    if (wide < side) return false;
+    int up = run(p, -falling, far);
+    int tall = up + run(p, falling, far) + 1;
+    if (tall < side) return false;
+    uint rows[26];
+    for (int y = 0; y < tall; ++y) {
+      int2 from = p + (y - up) * falling - left * rising;
+      uint row = 0;
+      for (int x = 0; x < wide; ++x) row |= uint(on(from + x * rising)) << x;
+      rows[y] = row;
+    }
+    return holds(rows, tall, side);
   }
 
-  bool narrow_along(Side s, int2 p, int2 axis) const {
-    if (!narrow(s, p, axis)) return false;
+  // `side` rows on end have `side` bits on end in the same place: a bit left after `n` halvings stands for 2^n on end.
+  static bool holds(thread uint *rows, int tall, int side) {
+    int have = 1;
+    for (; have < side;) {
+      int more = min(have, side - have);
+      tall -= more;
+      for (int y = 0; y < tall; ++y) {
+        uint row = rows[y] & rows[y + more];
+        rows[y] = row & (row >> more);
+      }
+      have += more;
+    }
+    uint any = 0;
+    for (int y = 0; y < tall; ++y) any |= rows[y];
+    return any != 0;
+  }
+
+  // Within three reaches from side to side along `axis`, and as narrow all along the other.
+  bool narrow_along(int2 p, int2 axis, int reach) const {
+    if (stem(p, axis, 3 * reach)) return false;
     for (int way = -3; way <= 3; way += 6) {
       for (int k = 1; k <= 2 * reach / 3; ++k) {
         int2 q = p + k * way * axis.yx;
-        if (!on(s, q)) break;
-        if (!narrow(s, q, axis)) return false;
+        if (!on(q)) break;
+        if (stem(q, axis, 3 * reach)) return false;
       }
     }
     return true;
   }
 
-  bool cell(Side s, int2 p) const { return narrow_along(s, p, int2(1, 0)) || narrow_along(s, p, int2(0, 1)); }
-
-  bool open(Side s, int2 p) const {
-    for (int k = 0; k < 16; ++k) {
-      int2 q = p + NEAR[k] * around / 9;
-      if (on(s, q) && wide(s, q, int2(1, 0), int2(0, 1), reach) && !cell(s, q)) return true;
-    }
-    return false;
+  bool cell(int2 p, int reach) const {
+    return narrow_along(p, int2(1, 0), reach) || narrow_along(p, int2(0, 1), reach);
   }
 
-  bool stem(Side s, int2 p, int2 step, int reaches) const {
-    int most = reaches * reach;
-    int one = run(s, p, step, most);
-    return one + run(s, p, -step, most) >= most;
+  // Every pixel of a tile is ink.
+  bool all_of(Map rings, int2 tile) const {
+    float2 ends = at(rings, tile).ba;
+    return min(sign * ends.x, sign * ends.y) >= bar;
   }
 
-  bool long_run(Side s, int2 p) const {
-    return stem(s, p, int2(1, 0), 3) || stem(s, p, int2(0, 1), 3) || stem(s, p, int2(1, 1), 2) ||
-           stem(s, p, int2(1, -1), 2);
+  // It is a cell, by `best` runs of the tiles about: a run of 2 TILE - 1 or more has a whole tile's line in it, in the
+  // tile it is asked in or the next, so with no such line along one axis it is narrow along that. (False says nothing.)
+  bool surely_cell(float4 best, int reach) const {
+    if (3 * reach + 1 < 2 * TILE - 1) return false;
+    float level = sign > 0.0f ? best.x : -best.y;
+    float upright = sign > 0.0f ? best.z : -best.w;
+    return min(level, upright) < bar;
   }
 
-  // The darkest and the lightest around, and the far sixteen's sum.
-  int3 near(int2 p) const {
-    int here = at(p);
-    int3 a = int3(here, here, 0);
-    for (int k = 0; k < 16; ++k) {
-      int2 d = NEAR[k];
-      int far = at(p + d * around / 9);
-      int close = at(p + int2(-d.y * around / 27, d.x * around / 27));
-      a = int3(min(a.x, min(far, close)), max(a.y, max(far, close)), a.z + far);
-    }
-    return a;
+  bool cell(Map runs, int2 p, int reach) const {
+    return surely_cell(at(runs, max(p, 0) / TILE), reach) || cell(p, reach);
   }
+};
 
-  int mark(int2 p) const {
-    int3 a = near(p);
-    int lo = a.x;
-    int hi = a.y;
-    bool light = a.z < 8 * (lo + hi);
-    bool named = tone == 1;
-    if (tone != 0 && light != named) {
-      // The ground: under the middle level when light words lie on it, else from it up.
-      Side ground = light ? Side{-1, 1 - (lo + hi)} : Side{1, lo + hi};
-      if (!open(ground, p)) light = named;
+// Ink as light, or as dark, as this: twice the luma, or its inverse, is `twice` or more.
+static Ink ink_from(Map luma, bool light, int twice) {
+  float least = float((twice + 1) / 2) - 0.5f;
+  return light ? Ink{luma, 1.0f, least / 255.0f} : Ink{luma, -1.0f, (least - 255.0f) / 255.0f};
+}
+
+// The darkest and the lightest around, and the far sixteen's sum.
+static int3 near(Map luma, int2 p, int around) {
+  int here = whole(at(luma, p).r);
+  int3 a = int3(here, here, 0);
+  for (int k = 0; k < 16; ++k) {
+    int2 d = NEAR[k];
+    int far = whole(at(luma, p + d * around / 9).r);
+    int close = whole(at(luma, p + int2(-d.y * around / 27, d.x * around / 27)).r);
+    a = int3(min(a.x, min(far, close)), max(a.y, max(far, close)), a.z + far);
+  }
+  return a;
+}
+
+// The marks lie on the picture with one pixel of its rim around it.
+fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
+                         Map rings [[texture(1)]], Map runs [[texture(2)]], Map near_runs [[texture(3)]],
+                         Map small [[texture(4)]]) {
+  int2 p = int2(in.position.xy) - 1;
+  Rule r = rule_of(e);
+  int faint = 3 * max(r.threshold, 5);
+  float4 ends = at(rings, max(p, 0) / TILE);
+  if (whole(ends.g - ends.r) * 16 < faint) return GROUND;
+  int3 a = near(luma, p, r.around);
+  int lo = a.x;
+  int hi = a.y;
+  int here = whole(at(luma, p).r);
+  auto is_ground = [&](int body) { return body * 16 < faint || body * FAINT < hi - lo; };
+  if (is_ground(max(here - lo, hi - here))) return GROUND;
+  bool light = a.z < 8 * (lo + hi);
+  bool named = r.tone == 1;
+  if (r.tone != 0 && light != named) {
+    // The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here.
+    Ink ground = ink_from(luma, !light, light ? 511 - (lo + hi) : lo + hi);
+    bool open = false;
+    if (!ground.surely_cell(at(near_runs, max(p, 0) / TILE), r.reach)) {
+      for (int k = 0; k < 16 && !open; ++k) {
+        int2 q = p + NEAR[k] * r.around / 9;
+        open = ground.on(q) && !ground.cell(runs, q, r.reach) && ground.square(small, q, r.reach + 1);
+      }
     }
-    int body = light ? at(p) - lo : hi - at(p);
-    if (body * 16 < 3 * max(threshold, 5) || body * FAINT < hi - lo) return GROUND;
-    Side ink = light ? Side{1, body + 2 * lo} : Side{-1, body - 2 * hi};
-    int tilted = (reach * 5 + 3) / 7;
-    int2 one = int2(1, 0);
-    int2 slant = int2(1, -1);
-    if (wide(ink, p, one, int2(0, 1), reach) ||
-        (!long_run(ink, p) &&
-         (wide(ink, p, slant, int2(1, 1), tilted) || wide(ink, p + one, slant, int2(1, 1), tilted)))) {
-      if (body < HATCHED || !cell(ink, p)) return PAPER;
-      return body >= FILLED ? SOLID : HATCH;
-    }
-    if (body < HATCHED && wide(ink, p, one, int2(0, 1), (reach + 1) / 2)) return PAPER;
-    int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
-    return STROKE + min(body * 255 / full, 255);
+    if (!open) light = named;
+  }
+  int body = light ? here - lo : hi - here;
+  if (is_ground(body)) return GROUND;
+  Ink ink = ink_from(luma, light, body + 2 * (light ? lo : 255 - hi));
+  bool shape = ink.all_of(rings, max(p, 0) / TILE) || ink.square(small, p, r.reach + 1);
+  if (!shape) {
+    int side = (r.reach * 5 + 3) / 7 + 1;
+    shape = (ink.corner(p, side) || ink.corner(p + int2(1, 0), side)) &&
+            !(ink.stem(p, int2(1, 0), 3 * r.reach) || ink.stem(p, int2(0, 1), 3 * r.reach) ||
+              ink.stem(p, int2(1, 1), 2 * r.reach) || ink.stem(p, int2(1, -1), 2 * r.reach));
+  }
+  if (shape) {
+    if (body < HATCHED || !ink.cell(runs, p, r.reach)) return PAPER;
+    return body >= FILLED ? SOLID : HATCH;
+  }
+  if (body < HATCHED && ink.square(small, p, (r.reach + 1) / 2 + 1)) return PAPER;
+  int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
+  return STROKE + min(body * 255 / full, 255);
+}
+
+// The ink's own reads: places of the picture, its rim past it.
+struct Sheet {
+  Map luma;
+  texture2d<uint> marks;
+  Rule r;
+
+  int v(int2 p) const { return whole(at(luma, p).r); }
+  int mark(int2 p) const { return int(marks.read(uint2(p + 1), 0).r); }
+
+  bool steep(int2 p) const {
+    int tl = v(p + int2(-1, -1)), tr = v(p + int2(1, -1));
+    int bl = v(p + int2(-1, 1)), br = v(p + int2(1, 1));
+    int gx = tr + 2 * v(p + int2(1, 0)) + br - tl - 2 * v(p + int2(-1, 0)) - bl;
+    int gy = bl + 2 * v(p + int2(0, 1)) + br - tl - 2 * v(p + int2(0, -1)) - tr;
+    return abs(gx) + abs(gy) >= r.threshold;
   }
 
   bool solid(int2 p) const {
@@ -173,90 +407,80 @@ struct Draft {
   }
 
   bool outline(int2 p) const {
+    if (solid(p)) return false;
     int lo = 255;
     int hi = 0;
     for (int k = 0; k < 25; ++k) {
-      int v = at(p + int2(k % 5 - 2, k / 5 - 2));
-      lo = min(lo, v);
-      hi = max(hi, v);
+      int here = v(p + int2(k % 5 - 2, k / 5 - 2));
+      lo = min(lo, here);
+      hi = max(hi, here);
     }
-    if (hi == lo) return false;
-    bool here = 2 * at(p) >= lo + hi;
-    if (!here && width < 2) return false;
-    // The cheap questions first: which neighbours are across a steep step at all.
-    bool4 across = bool4(false);
+    // No gradient here or beside here is over eight times what the 5 x 5 spans.
+    if (hi == lo || 8 * (hi - lo) < r.threshold) return false;
+    bool here = 2 * v(p) >= lo + hi;
+    if (!here && r.width < 2) return false;
     bool own = steep(p);
-    for (int k = 0; k < 4; ++k) {
+    bool crossed = false;
+    for (int k = 0; k < 4 && !crossed; ++k) {
       int2 q = p + SIDES[k];
-      across[k] = ((2 * at(q) >= lo + hi) != here) && (own || steep(q));
+      crossed = ((2 * v(q) >= lo + hi) != here) && !solid(q) && (own || steep(q));
     }
-    if (!any(across)) return false;
-    int3 a = near(p);
-    if ((hi - lo) * FAINT < a.y - a.x || solid(p)) return false;
-    for (int k = 0; k < 4; ++k) {
-      if (across[k] && !solid(p + SIDES[k])) return true;
-    }
-    return false;
+    if (!crossed) return false;
+    int3 a = near(luma, p, r.around);
+    return (hi - lo) * FAINT >= a.y - a.x;
   }
 
-  // One side of an outline across `axis`: its level, and the most it departs from it.
-  int2 flank(int2 p, int2 axis) const {
-    int far = reach;
-    int level = at(p + far * axis);
+  // One side of an outline across `axis`: the most it departs from its level.
+  int flank(int2 p, int2 axis, int level) const {
+    int far = r.reach;
     int most = 0;
     int outs[3] = {far / 2, far * 3 / 4, far};
     int alongs[5] = {-far, -far / 2, 0, far / 2, far};
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 5; ++j) {
-        most = max(most, abs(level - at(p + outs[i] * axis + alongs[j] * abs(axis.yx))));
+        most = max(most, abs(level - v(p + outs[i] * axis + alongs[j] * abs(axis.yx))));
       }
     }
-    return int2(level, most);
+    return most;
   }
 
   bool shaded(int2 p, int2 axis) const {
-    int2 a = flank(p, axis);
-    int2 b = flank(p, -axis);
-    return (abs(a.x - b.x) - 2 * (a.y + b.y)) * 4 >= max(threshold, 1);
+    int a = v(p + r.reach * axis);
+    int b = v(p - r.reach * axis);
+    int least = max(r.threshold, 1);
+    if (abs(a - b) * 4 < least) return false;
+    return (abs(a - b) - 2 * (flank(p, axis, a) + flank(p, -axis, b))) * 4 >= least;
   }
 
-  int ink_at(int2 p) const {
+  int ink(int2 p) const {
     int m = mark(p);
     int ink = 0;
     if (m >= STROKE) {
       ink = m - STROKE;
-    } else if (m == SOLID || (m == HATCH && 2 * ((p.x + p.y) % hatch) < hatch)) {
+    } else if (m == SOLID || (m == HATCH && 2 * ((p.x + p.y) % r.hatch) < r.hatch)) {
       ink = 255;
     }
     if (ink < 255 && outline(p)) ink = 255;
-    if (shade > ink && (shaded(p, int2(1, 0)) || shaded(p, int2(0, 1)))) ink = shade;
+    if (r.shade > ink && (shaded(p, int2(1, 0)) || shaded(p, int2(0, 1)))) ink = r.shade;
     return ink;
   }
 };
 
-fragment float4 vulpine_draft_fragment(EffectVertex in [[stage_in]],
-                                       constant VulpineEffect &e [[buffer(0)]],
-                                       texture2d<float> copy [[texture(0)]],
+fragment float4 vulpine_draft_fragment(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
+                                       Map copy [[texture(0)]], Map luma [[texture(1)]], Map rings [[texture(2)]],
+                                       texture2d<uint> marks [[texture(3)]],
                                        constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
                                        constant uint &fast_clip_enabled [[buffer(29)]]) {
-  // `Effect::uniforms` has checked the ranges: look is kind, mix, threshold, shade; tone is line width, ground's tone,
-  // reach, hatch; ground is the paper and `around`; crt is the ink.
-  Draft d;
-  d.copy = copy;
-  d.size = int2(e.region.zw);
-  d.threshold = int(e.look.z);
-  d.shade = int(e.look.w);
-  d.width = int(e.tone.x);
-  d.tone = int(e.tone.y);
-  d.reach = int(e.tone.z);
-  d.hatch = int(e.tone.w);
-  d.around = int(e.ground.w);
   float2 frag = in.position.xy;
   int2 p = int2(frag - e.region.xy);
+  Sheet sheet = {luma, marks, rule_of(e)};
+  float4 ends = rings.read(uint2(p / TILE), 0);
+  // As in `outline`: a tile this even has no line and no mark, and no shade either.
+  bool blank = round((ends.g - ends.r) * 255.0f) * 8.0f < float(sheet.r.threshold);
+  float ink = blank ? 0.0 : float(sheet.ink(p)) / 255.0;
   float4 original = copy.read(uint2(p), 0);
-  float3 drawn = mix(e.ground.rgb, e.crt.rgb, float(d.ink_at(p)) / 255.0);
   float amount = clamp(e.look.y, 0.0, 1.0);
-  float4 color = float4(mix(original.rgb, drawn, amount), mix(original.a, 1.0, amount));
+  float4 color = float4(mix(original.rgb, mix(e.ground.rgb, e.crt.rgb, ink), amount), mix(original.a, 1.0, amount));
   float coverage = 1.0;
   for (uint index = 0; index < fast_clip_enabled; ++index) {
     coverage = min(coverage, clip_coverage(frag, fast_clip_shapes[index]));
