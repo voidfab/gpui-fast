@@ -3293,6 +3293,14 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// vulpine (FOX9-590bf39a): [`Self::render_to_image`] without its wait: the frame is handed to the GPU here, and the
+    /// returned [`crate::ImageLater`] waits for it and copies its pixels, off the main thread.
+    #[cfg(any(test, feature = "test-support", feature = "offscreen-image"))]
+    pub fn render_to_image_later(&self) -> anyhow::Result<crate::ImageLater> {
+        self.platform_window
+            .render_to_image_later(&self.rendered_frame.scene)
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]
