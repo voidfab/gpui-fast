@@ -652,7 +652,10 @@ fn draft_goes_over_the_drawing_before_with_one_border() -> Result<()> {
                         .chunks(800 * 4)
                         .zip(pictures[k].drawing.chunks(800 * 4));
                     let mut rows = rows.enumerate().filter(|(_, (a, b))| a != b);
-                    (rows.next().map(|(y, _)| y), rows.last().map(|(y, _)| y))
+                    (
+                        rows.next().map(|(y, _)| y),
+                        rows.next_back().map(|(y, _)| y),
+                    )
                 };
                 assert!(
                     rows == 0 || rows == 600,
@@ -790,7 +793,7 @@ fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
     for empty in [0.05, 0.3, 0.6, 0.9] {
         let mut pace = super::draft::Pace::default();
         for sheet in 0..4 {
-            let (mut done, mut strips) = (0u32, 0);
+            let (mut done, mut strips, mut at) = (0u32, 0, 1.0);
             while done < whole {
                 let weight = pace.strip(whole).min(whole - done);
                 let full = f64::from(done) >= f64::from(whole) * empty;
@@ -799,7 +802,8 @@ fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
                     ms <= 5.0,
                     "{empty} empty, drawing {sheet}: a strip of {ms} ms"
                 );
-                pace.took(ms);
+                pace.took(at..at + f64::from(ms) / 1000.0);
+                at += 1.0 / 60.0;
                 (done, strips) = (done + weight, strips + 1);
             }
             assert!(
@@ -808,6 +812,23 @@ fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
             );
         }
     }
+}
+
+/// An app's frame that takes the GPU long makes no strip smaller, though the strip's time runs from within it; a strip that
+/// takes long by itself does.
+#[test]
+fn draft_strips_do_not_pay_for_the_apps_own_frame() {
+    let whole = 305_000_000u32;
+    let mut pace = super::draft::Pace::default();
+    let even = pace.strip(whole);
+    for at in 0..50 {
+        let at = f64::from(at) / 60.0;
+        pace.framed(at + 0.009);
+        pace.took(at + 0.001..at + 0.011);
+        assert_eq!(pace.strip(whole), even);
+    }
+    pace.took(2.0..2.010);
+    assert!(pace.strip(whole) < even);
 }
 
 /// The carriage on the pen's line: only in a small box about the line is a frame another than one with a line alone, the line

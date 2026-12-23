@@ -211,6 +211,8 @@ pub fn draft_wants() -> DraftWants {
 pub(super) struct Pace {
     /// The part of the even one, from 1 down; 0 before the first strip.
     part: f32,
+    /// When the GPU was done with the last frame of the app that a strip came after, in seconds.
+    frame: f64,
 }
 
 impl Pace {
@@ -222,7 +224,15 @@ impl Pace {
         ((whole as f32 / STRIPS) * self.part).max(1.0) as u32
     }
 
-    pub(super) fn took(&mut self, ms: f32) {
+    /// The GPU was done with the app's own frame.
+    pub(super) fn framed(&mut self, end: f64) {
+        self.frame = self.frame.max(end);
+    }
+
+    /// The GPU ran a strip in `ran`. It runs buffers beside each other, so a strip's time also has the rest of the frame
+    /// before it: only what comes after that is the strip's own.
+    pub(super) fn took(&mut self, ran: Range<f64>) {
+        let ms = ((ran.end - ran.start.max(self.frame)) * 1000.0) as f32;
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
@@ -314,6 +324,8 @@ impl Desks {
                 // The GPU keeps the order of the queue, and this frame reads what the strip draws beside.
                 commands.enqueue();
                 ahead = true;
+                let pace = self.pace.clone();
+                when_done(commands, move |ran| lock(&pace).framed(ran.end));
             }
             let drawn = pipelines(device)
                 .context("the draft look's pipelines")
@@ -670,7 +682,7 @@ impl Plate {
         )?;
         let timed = pace.clone();
         when_done(&commands, move |ran| {
-            lock(&timed).took(((ran.end - ran.start) * 1000.0) as f32);
+            lock(&timed).took(ran.clone());
             note_run(ran, weight);
         });
         commands.commit();
