@@ -1,3 +1,6 @@
+#ifndef STAGE
+#define STAGE 0
+#endif
 // vulpine (HFX29), not upstream: the draft look, the frame redrawn as ink lines on paper. Compiled after
 // shader_effect.metal, whose structs and clip coverage it uses, into a library of its own (shader_effect_draft.rs).
 //
@@ -12,6 +15,7 @@
 //   vulpine_draft_fragment                 the ink, on the frame
 
 constant int TILE = 16;
+constant int SMALL = 4;
 constant int FULL_STROKE = 96;
 constant int FAINT = 4;
 constant int HATCHED = 52;
@@ -31,6 +35,8 @@ constant int2 NEAR[16] = {
 constant int2 SIDES[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
 
 typedef texture2d<float> Map;
+
+constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::nearest);
 
 // `Effect::uniforms` has checked the ranges: look is kind, mix, threshold, shade; tone is line width, ground's tone, reach,
 // hatch; ground is the paper and `around`; crt is the ink.
@@ -59,32 +65,87 @@ fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]])
   return float((54 * v.r + 183 * v.g + 19 * v.b) >> 8) / 255.0f;
 }
 
-// The darkest and the lightest of a tile.
-fragment float2 draft_tiles(EffectVertex in [[stage_in]], Map luma [[texture(0)]]) {
+// A tile's darkest and lightest (ends), and its best level run and upright run from side to side: the lightest that a line
+// of it is all over (x, z), and the darkest (y, w).
+struct Tile {
+  float2 ends [[color(0)]];
+  float4 runs [[color(1)]];
+};
+
+fragment Tile draft_tiles(EffectVertex in [[stage_in]], Map luma [[texture(0)]]) {
   int2 from = int2(in.position.xy) * TILE;
-  float2 ends = float2(1.0, 0.0);
+  float2 down[TILE];
+  for (int x = 0; x < TILE; ++x) down[x] = float2(1.0, 0.0);
+  Tile out = {float2(1.0, 0.0), float4(0.0, 1.0, 0.0, 1.0)};
   for (int y = 0; y < TILE; ++y) {
+    float2 across = float2(1.0, 0.0);
     for (int x = 0; x < TILE; ++x) {
       float v = at(luma, from + int2(x, y)).r;
-      ends = float2(min(ends.x, v), max(ends.y, v));
+      across = float2(min(across.x, v), max(across.y, v));
+      down[x] = float2(min(down[x].x, v), max(down[x].y, v));
     }
+    out.ends = float2(min(out.ends.x, across.x), max(out.ends.y, across.y));
+    out.runs.xy = float2(max(out.runs.x, across.x), min(out.runs.y, across.y));
+  }
+  for (int x = 0; x < TILE; ++x) out.runs.zw = float2(max(out.runs.z, down[x].x), min(out.runs.w, down[x].y));
+  return out;
+}
+
+// The darkest and the lightest of a small tile.
+fragment float2 draft_small(EffectVertex in [[stage_in]], Map luma [[texture(0)]]) {
+  float2 unit = 1.0f / float2(luma.get_width(), luma.get_height());
+  int2 from = int2(in.position.xy) * SMALL;
+  float2 ends = float2(1.0, 0.0);
+  for (int k = 0; k < 4; ++k) {
+    float4 four = luma.gather(edge, float2(from + 2 * int2(k % 2, k / 2) + 1) * unit);
+    ends = float2(min(ends.x, min(min(four.x, four.y), min(four.z, four.w))),
+                  max(ends.y, max(max(four.x, four.y), max(four.z, four.w))));
   }
   return ends;
 }
 
-// The same with the tiles beside it (rg), which is all a pixel of the tile can read of the near places, and its own (ba).
-fragment float4 draft_rings(EffectVertex in [[stage_in]], Map tiles [[texture(0)]]) {
+// What the tiles near one hold: `ends` of it and the tiles beside it, which is all a pixel of it can read of the near
+// places, and its own (zw); the best runs that a cell test at a pixel of it can meet, and those that one at any of the near
+// places can.
+struct Rings {
+  float4 ends [[color(0)]];
+  float4 runs [[color(1)]];
+  float4 near_runs [[color(2)]];
+};
+
+// The best runs of the tiles out to `out` along the runs and `side` across them. Past the picture its rim goes on for ever,
+// which no tile holds: near it any run may be.
+static float4 best(Map runs, int2 p, int out, int side) {
+  int most = max(out, side);
+  if (any(p < most) || any(p + most >= int2(runs.get_width(), runs.get_height()))) return float4(1.0, 0.0, 1.0, 0.0);
+  float4 b = float4(0.0, 1.0, 0.0, 1.0);
+  for (int i = -out; i <= out; ++i) {
+    for (int j = -side; j <= side; ++j) {
+      float2 level = at(runs, p + int2(i, j)).rg;
+      float2 upright = at(runs, p + int2(j, i)).ba;
+      b = float4(max(b.x, level.x), min(b.y, level.y), max(b.z, upright.x), min(b.w, upright.y));
+    }
+  }
+  return b;
+}
+
+fragment Rings draft_rings(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
+                           Map tiles [[texture(0)]], Map runs [[texture(1)]]) {
   int2 p = int2(in.position.xy);
+  Rule r = rule_of(e);
   float2 own = at(tiles, p).rg;
   float2 ends = own;
   for (int k = 0; k < 9; ++k) {
     float2 v = at(tiles, p + int2(k % 3, k / 3) - 1).rg;
     ends = float2(min(ends.x, v.x), max(ends.y, v.y));
   }
-  return float4(ends, own);
+  // A cell test walks two reaches across the runs; the near places are `around` away at the most.
+  int walk = (2 * r.reach + TILE - 1) / TILE;
+  int away = (r.around + TILE - 1) / TILE;
+  int both = (2 * r.reach + r.around + TILE - 1) / TILE;
+  return Rings{float4(ends, own), best(runs, p, 1, walk), best(runs, p, 1 + away, both)};
 }
 
-constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::nearest);
 
 // Ink at one level: the places as light as that (sign 1), or as dark (sign -1).
 struct Ink {
@@ -121,22 +182,63 @@ struct Ink {
   }
 
   // A square of ink `side` wide has `p`, which is ink, in it. Every row of such a square has a place over or under `p`, so
-  // only the rows its upright run goes through are read.
+  // only the rows its upright run goes through are read, as far as its level run goes.
   bool square(int2 p, int side) const {
     int far = side - 1;
     int left = run(p, int2(-1, 0), far);
-    if (left + run(p, int2(1, 0), far) < far) return false;
+    int across = left + run(p, int2(1, 0), far) + 1;
+    if (across < side) return false;
     int up = run(p, int2(0, -1), far);
     int tall = up + run(p, int2(0, 1), far) + 1;
     if (tall < side) return false;
-    uint keep = (1u << (2 * far + 1)) - 1;
+    uint keep = (1u << across) - 1;
     uint rows[26];
     for (int y = 0; y < tall; y += 2) {
-      uint2 two = pair_of_rows(p + int2(-far, y - up), 2 * far + 1) & keep;
+      uint2 two = pair_of_rows(p + int2(-left, y - up), across) & keep;
       rows[y] = two.x;
       rows[y + 1] = two.y;
     }
     return holds(rows, tall, side);
+  }
+
+  // The same, asked first of the small tiles: `side` places hold (side - 3) / 4 whole ones wherever they lie, so where no
+  // square of so many is ink there is none, and where one of as many as cover `side` is, over `p`, there is.
+  bool square(Map small, int2 p, int side) const {
+    int inside = (side - SMALL + 1) / SMALL;
+    int over = (side + SMALL - 1) / SMALL;
+    int2 size = int2(small.get_width(), small.get_height());
+    int2 from = (p >> 2) - 3;
+    if (inside < 1 || any(from < 0) || any(from + 8 > size)) return square(p, side);
+    float2 unit = 1.0f / float2(size);
+    uint rows[8];
+    for (int y = 0; y < 8; y += 2) {
+      uint2 two = 0;
+      for (int x = 0; x < 8; x += 2) {
+        float2 place = float2(from + int2(x + 1, y + 1)) * unit;
+        float4 four = sign > 0.0f ? small.gather(edge, place, int2(0), component::x)
+                                  : small.gather(edge, place, int2(0), component::y);
+        uint4 on = uint4(sign * four >= bar);
+        two |= uint2(on.w | on.z << 1, on.x | on.y << 1) << x;
+      }
+      rows[y] = two.x;
+      rows[y + 1] = two.y;
+    }
+    // the small tile of `p` is the fourth of the eight
+    bool some = false;
+    bool sure = false;
+    for (int y = 0; y < 8; ++y) {
+      uint few = 0xff, many = y <= 3 && y + over > 3 ? 0xf : 0;
+      for (int k = 0; k < over; ++k) {
+        uint row = y + k < 8 ? rows[y + k] : 0;
+        for (int x = 0; x < over; ++x) {
+          if (k < inside && x < inside) few &= row >> x;
+          many &= row >> x;
+        }
+      }
+      some = some || few != 0;
+      sure = sure || (many & (0xfu << (4 - over))) != 0;
+    }
+    return sure || (some && square(p, side));
   }
 
   // The same of a square on its corner, the rows along one diagonal and the columns along the other.
@@ -194,18 +296,23 @@ struct Ink {
     return narrow_along(p, int2(1, 0), reach) || narrow_along(p, int2(0, 1), reach);
   }
 
-  // A square of it has `p` in it and it is no cell. A tile is wider than the square and three are longer than a cell, so
-  // on a plain ground the tiles say so.
-  bool wide(Map rings, int2 p, int reach) const {
-    if (!on(p)) return false;
-    int2 tile = p / TILE;
-    int2 cross[5] = {int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
-    bool all = true;
-    for (int k = 0; k < 5 && all; ++k) {
-      float2 ends = at(rings, tile + cross[k]).ba;
-      all = min(sign * ends.x, sign * ends.y) >= bar;
-    }
-    return all || (!cell(p, reach) && square(p, reach + 1));
+  // Every pixel of a tile is ink.
+  bool all_of(Map rings, int2 tile) const {
+    float2 ends = at(rings, tile).ba;
+    return min(sign * ends.x, sign * ends.y) >= bar;
+  }
+
+  // It is a cell, by `best` runs of the tiles about: a run of 2 TILE - 1 or more has a whole tile's line in it, in the
+  // tile it is asked in or the next, so with no such line along one axis it is narrow along that. (False says nothing.)
+  bool surely_cell(float4 best, int reach) const {
+    if (3 * reach + 1 < 2 * TILE - 1) return false;
+    float level = sign > 0.0f ? best.x : -best.y;
+    float upright = sign > 0.0f ? best.z : -best.w;
+    return min(level, upright) < bar;
+  }
+
+  bool cell(Map runs, int2 p, int reach) const {
+    return surely_cell(at(runs, max(p, 0) / TILE), reach) || cell(p, reach);
   }
 };
 
@@ -230,7 +337,8 @@ static int3 near(Map luma, int2 p, int around) {
 
 // The marks lie on the picture with one pixel of its rim around it.
 fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
-                         Map rings [[texture(1)]]) {
+                         Map rings [[texture(1)]], Map runs [[texture(2)]], Map near_runs [[texture(3)]],
+                         Map small [[texture(4)]]) {
   int2 p = int2(in.position.xy) - 1;
   Rule r = rule_of(e);
   int faint = 3 * max(r.threshold, 5);
@@ -240,6 +348,7 @@ fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e
   int lo = a.x;
   int hi = a.y;
   int here = whole(at(luma, p).r);
+  if (STAGE == 1) return uint(a.x + a.y + a.z);
   auto is_ground = [&](int body) { return body * 16 < faint || body * FAINT < hi - lo; };
   if (is_ground(max(here - lo, hi - here))) return GROUND;
   bool light = a.z < 8 * (lo + hi);
@@ -248,24 +357,33 @@ fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e
     // The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here.
     Ink ground = ink_from(luma, !light, light ? 511 - (lo + hi) : lo + hi);
     bool open = false;
-    for (int k = 0; k < 16 && !open; ++k) open = ground.wide(rings, p + NEAR[k] * r.around / 9, r.reach);
+    if (!ground.surely_cell(at(near_runs, max(p, 0) / TILE), r.reach)) {
+      for (int k = 0; k < 16 && !open; ++k) {
+        int2 q = p + NEAR[k] * r.around / 9;
+        open = ground.on(q) && !ground.cell(runs, q, r.reach) && ground.square(small, q, r.reach + 1);
+      }
+    }
     if (!open) light = named;
   }
   int body = light ? here - lo : hi - here;
+  if (STAGE == 2) return uint(body);
   if (is_ground(body)) return GROUND;
   Ink ink = ink_from(luma, light, body + 2 * (light ? lo : 255 - hi));
-  bool shape = ink.square(p, r.reach + 1);
+  bool shape = ink.all_of(rings, max(p, 0) / TILE) || ink.square(small, p, r.reach + 1);
+  if (STAGE == 3) return uint(shape);
   if (!shape) {
     int side = (r.reach * 5 + 3) / 7 + 1;
     shape = (ink.corner(p, side) || ink.corner(p + int2(1, 0), side)) &&
             !(ink.stem(p, int2(1, 0), 3 * r.reach) || ink.stem(p, int2(0, 1), 3 * r.reach) ||
               ink.stem(p, int2(1, 1), 2 * r.reach) || ink.stem(p, int2(1, -1), 2 * r.reach));
   }
+  if (STAGE == 4) return uint(shape);
   if (shape) {
-    if (body < HATCHED || !ink.cell(p, r.reach)) return PAPER;
+    if (body < HATCHED || !ink.cell(runs, p, r.reach)) return PAPER;
     return body >= FILLED ? SOLID : HATCH;
   }
-  if (body < HATCHED && ink.square(p, (r.reach + 1) / 2 + 1)) return PAPER;
+  if (STAGE == 5) return 1;
+  if (body < HATCHED && ink.square(small, p, (r.reach + 1) / 2 + 1)) return PAPER;
   int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
   return STROKE + min(body * 255 / full, 255);
 }

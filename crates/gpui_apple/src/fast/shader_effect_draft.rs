@@ -27,15 +27,21 @@ pub(super) const SOURCE: &str = concat!(
 
 /// A tile's side, in pixels: the shader's.
 const TILE: usize = 16;
+/// A small tile's.
+const SMALL: usize = 4;
 
 pub(super) type Map = Retained<ProtocolObject<dyn MTLTexture>>;
 
 /// Each pass's fragment function and what it draws into, in order.
-const PASSES: [(&str, MTLPixelFormat); 4] = [
-    ("draft_luma", MTLPixelFormat::R8Unorm),
-    ("draft_tiles", MTLPixelFormat::RG8Unorm),
-    ("draft_rings", MTLPixelFormat::RGBA8Unorm),
-    ("draft_mark", MTLPixelFormat::R16Uint),
+const PASSES: [(&str, &[MTLPixelFormat]); 5] = [
+    ("draft_luma", &[MTLPixelFormat::R8Unorm]),
+    (
+        "draft_tiles",
+        &[MTLPixelFormat::RG8Unorm, MTLPixelFormat::RGBA8Unorm],
+    ),
+    ("draft_rings", &[MTLPixelFormat::RGBA8Unorm; 3]),
+    ("draft_small", &[MTLPixelFormat::RG8Unorm]),
+    ("draft_mark", &[MTLPixelFormat::R16Uint]),
 ];
 
 thread_local! {
@@ -74,15 +80,21 @@ fn build(device: &ProtocolObject<dyn MTLDevice>) -> Result<Vec<Pipeline>, String
     let vertex = function("draft_pass_vertex")?;
     PASSES
         .iter()
-        .map(|(name, format)| {
+        .map(|(name, formats)| {
             let descriptor = MTLRenderPipelineDescriptor::new();
             descriptor.setLabel(Some(&NSString::from_str(name)));
             descriptor.setVertexFunction(Some(&vertex));
             let fragment = function(name)?;
             descriptor.setFragmentFunction(Some(&fragment));
-            // SAFETY: Index zero is within the pipeline's color attachment array.
-            let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-            attachment.setPixelFormat(*format);
+            for (index, format) in formats.iter().enumerate() {
+                // SAFETY: a pass draws into three at most, within the pipeline's color attachment array.
+                let attachment = unsafe {
+                    descriptor
+                        .colorAttachments()
+                        .objectAtIndexedSubscript(index)
+                };
+                attachment.setPixelFormat(*format);
+            }
             device
                 .newRenderPipelineStateWithDescriptor_error(&descriptor)
                 .map_err(describe)
@@ -129,24 +141,35 @@ pub(super) fn encode(
     };
     let tiled = (width.div_ceil(TILE), height.div_ceil(TILE));
     // The marks reach one pixel past the picture: the ink of a pixel reads those beside it.
-    let sizes = [(width, height), tiled, tiled, (width + 2, height + 2)];
-    let mut maps = Vec::new();
-    for ((_, format), size) in PASSES.iter().zip(sizes) {
-        maps.push(map(device, *format, size)?);
+    let small = (width.div_ceil(SMALL), height.div_ceil(SMALL));
+    let sizes = [
+        (width, height),
+        tiled,
+        tiled,
+        small,
+        (width + 2, height + 2),
+    ];
+    let mut maps: Vec<Vec<Map>> = Vec::new();
+    for ((_, formats), size) in PASSES.iter().zip(sizes) {
+        let made = formats.iter().map(|format| map(device, *format, size));
+        maps.push(made.collect::<Result<_>>()?);
     }
-    let [luma, tiles, rings, marks] = maps.try_into().ok().context("a map for each pass")?;
-    let pass = |index: usize, into: &Map, from: &[&ProtocolObject<dyn MTLTexture>]| {
-        draw(commands, &pipelines[index], uniforms, into, from)
+    let [luma, tiles, rings, small, marks] = maps.as_slice() else {
+        anyhow::bail!("maps for each pass");
     };
-    pass(0, &luma, &[copy])?;
-    pass(1, &tiles, &[&luma])?;
-    pass(2, &rings, &[&tiles])?;
-    pass(3, &marks, &[&luma, &rings])?;
+    let pass = |index: usize, from: &[&ProtocolObject<dyn MTLTexture>]| {
+        draw(commands, &pipelines[index], uniforms, &maps[index], from)
+    };
+    pass(0, &[copy])?;
+    pass(1, &[&luma[0]])?;
+    pass(2, &[&tiles[0], &tiles[1]])?;
+    pass(3, &[&luma[0]])?;
+    pass(4, &[&luma[0], &rings[0], &rings[1], &rings[2], &small[0]])?;
     #[cfg(test)]
     if super::tests::passes_only() {
         return Ok(None);
     }
-    Ok(Some([luma, rings, marks]))
+    Ok(Some([luma[0].clone(), rings[0].clone(), marks[0].clone()]))
 }
 
 /// One pass: every pixel of `into`, from the maps in `from`.
@@ -154,7 +177,7 @@ fn draw(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     pipeline: &Pipeline,
     uniforms: &Uniforms,
-    into: &Map,
+    into: &[Map],
     from: &[&ProtocolObject<dyn MTLTexture>],
 ) -> Result<()> {
     #[cfg(test)]
@@ -162,11 +185,17 @@ fn draw(
         return Ok(());
     }
     let descriptor = MTLRenderPassDescriptor::new();
-    // SAFETY: Index zero is within the render pass's color attachment array.
-    let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-    attachment.setTexture(Some(into));
-    attachment.setLoadAction(MTLLoadAction::DontCare);
-    attachment.setStoreAction(MTLStoreAction::Store);
+    for (index, map) in into.iter().enumerate() {
+        // SAFETY: a pass draws into three at most, within the render pass's color attachment array.
+        let attachment = unsafe {
+            descriptor
+                .colorAttachments()
+                .objectAtIndexedSubscript(index)
+        };
+        attachment.setTexture(Some(map));
+        attachment.setLoadAction(MTLLoadAction::DontCare);
+        attachment.setStoreAction(MTLStoreAction::Store);
+    }
     let encoder = commands
         .renderCommandEncoderWithDescriptor(&descriptor)
         .context("a render pass of the draft look")?;
