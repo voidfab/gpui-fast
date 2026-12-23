@@ -47,8 +47,10 @@ pub(super) const SOURCE: &str = concat!(
 pub(super) const REST: Duration = Duration::from_millis(200);
 /// How long a drawing takes at least, so that the pen can be followed; a GPU that needs longer takes longer.
 const PLOT: Duration = Duration::from_millis(1300);
+/// How long the wash under the first drawing may stay the picture the drawing is made of: then it is the picture as it is.
+const HOLD: Duration = Duration::from_secs(3);
 /// The GPU time a strip aims at, in ms.
-const STRIP_MS: f32 = 2.0;
+const STRIP_MS: f32 = 2.4;
 /// Frames a drawing is kept that no group shows.
 const UNSEEN: u32 = 8;
 /// A tile's side, in pixels: the shader's.
@@ -58,6 +60,7 @@ const SMALL: usize = 4;
 
 pub(super) type Map = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 
 /// Each pass's fragment function and what it draws into.
 const PASSES: [(&str, &[MTLPixelFormat]); 10] = [
@@ -229,6 +232,7 @@ impl Pace {
 /// A drawing: its picture, what the passes found of it, and how far it is.
 struct Plate {
     number: u64,
+    began: Instant,
     luma: Map,
     rule: Uniforms,
     ink: Map,
@@ -271,6 +275,8 @@ struct Desk {
     done: Option<Plate>,
     /// The one the pen is at.
     next: Option<Plate>,
+    /// The luma of a picture that no drawing is made of, written anew by each frame that needs it.
+    live: Option<Map>,
     /// Frames since a group had it.
     unseen: u32,
 }
@@ -360,6 +366,7 @@ impl Desks {
                 told,
                 done: None,
                 next: None,
+                live: None,
                 unseen: 1,
             });
             self.desks.len() - 1
@@ -382,19 +389,22 @@ impl Desks {
         let at = self.desk(size);
         let desk = &mut self.desks[at];
         let begins = desk.follow(uniforms, Instant::now());
-        // Under a pen on its way over a finished drawing the picture shows nowhere.
-        let luma = if begins || desk.next.is_none() || desk.done.is_none() {
-            let luma = map(device, MTLPixelFormat::R8Unorm, size)?;
-            desk.take(device, commands, &pipelines, copy, uniforms, &luma)?;
-            Some(luma)
-        } else {
-            None
-        };
-        if begins && let Some(luma) = &luma {
+        // While the pen is on its way the picture as it is shows nowhere, but for the wash under a pen that takes too long.
+        let late = |plate: &Plate| plate.began.elapsed() > HOLD;
+        if desk.next.is_none() || desk.done.is_none() && desk.next.as_ref().is_some_and(late) {
+            let live = match desk.live.take() {
+                Some(live) => live,
+                None => map(device, MTLPixelFormat::R8Unorm, size)?,
+            };
+            desk.take(device, commands, &pipelines, copy, uniforms, &live)?;
+            desk.live = Some(live);
+        }
+        if begins && let Some(luma) = desk.live.clone() {
             self.begun += 1;
-            match Plate::begin(device, luma.clone(), *uniforms, size, self.begun) {
+            match Plate::begin(device, luma, *uniforms, size, self.begun) {
                 Ok(plate) => {
                     desk.next = Some(plate);
+                    desk.live = None;
                     let mut told = lock(&desk.told);
                     told.drawing = true;
                     told.changed = false;
@@ -408,7 +418,9 @@ impl Desks {
         let rows = desk.next.as_ref().map(|plate| plate.shown(size.1));
         let old = desk.done.as_ref().map(|plate| plate.ink.clone());
         let washed = u32::from(old.is_none());
-        let below = old.or(luma).context("what shows under the pen")?;
+        let held = desk.next.as_ref().map(|plate| &plate.luma);
+        let below = old.or_else(|| desk.live.as_ref().or(held).cloned());
+        let below = below.context("what shows under the pen")?;
         Ok(Frame {
             above: desk
                 .next
@@ -443,7 +455,7 @@ fn pen_of(uniforms: &Uniforms) -> Pen {
 }
 
 /// What a frame shows: from the top `rows[0]` rows of pixels of the ink `above`, the pen's line, and then `below`, which is
-/// ink too, or the picture's luma for the wash if `rows[1]` is not 0.
+/// ink too, or a picture's luma for the wash if `rows[1]` is not 0.
 pub(super) struct Frame {
     pub(super) above: Map,
     pub(super) below: Map,
@@ -555,6 +567,7 @@ impl Plate {
         let one = |index: usize, size: (usize, usize)| map(device, PASSES[index].1[0], size);
         Ok(Self {
             number,
+            began: Instant::now(),
             luma,
             rule,
             ink: one(INK, (width, height))?,
@@ -729,6 +742,9 @@ impl Work {
         };
         let from = self.done;
         let mut weight = 0u32;
+        // The steps before the ink all write the marks and read them only where they write, so they share an encoder: the
+        // GPU loads and stores the whole of a target for each.
+        let mut open: Option<(bool, Encoder)> = None;
         while self.done < end {
             let next = weight.saturating_add(costs(self.done));
             if self.done > from && next > most {
@@ -749,7 +765,7 @@ impl Work {
             } else {
                 (row + 1) * TILE
             };
-            Pass {
+            let pass = Pass {
                 pipeline: &pipelines[index],
                 uniforms: rule,
                 into: std::slice::from_ref(into),
@@ -761,13 +777,23 @@ impl Work {
                     height: below - row * TILE,
                 }),
                 begins: row == 0 && matches!(index, MARK | INK),
+            };
+            if let Some((_, before)) = open.take_if(|(inks, _)| *inks != (index == INK)) {
+                before.endEncoding();
             }
-            .draw(commands, |encoder| {
+            let (_, encoder) = match &mut open {
+                Some(open) => open,
+                none => none.insert((index == INK, pass.open(commands)?)),
+            };
+            pass.run(encoder, |encoder| {
                 // SAFETY: the word is copied by the call.
                 unsafe {
                     encoder.setFragmentBytes_length_atIndex(NonNull::from(&first).cast(), 4, 1);
                 }
-            })?;
+            });
+        }
+        if let Some((_, last)) = open {
+            last.endEncoding();
         }
         Ok(weight)
     }
@@ -933,6 +959,14 @@ impl Pass<'_> {
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
         more: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>),
     ) -> Result<()> {
+        let encoder = self.open(commands)?;
+        self.run(&encoder, more);
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    /// An encoder of its target, to be ended by the caller.
+    fn open(&self, commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<Encoder> {
         let descriptor = MTLRenderPassDescriptor::new();
         for (index, map) in self.into.iter().enumerate() {
             // SAFETY: a pass draws into three at most, within the render pass's color attachment array.
@@ -949,14 +983,22 @@ impl Pass<'_> {
             });
             attachment.setStoreAction(MTLStoreAction::Store);
         }
-        let encoder = commands
+        commands
             .renderCommandEncoderWithDescriptor(&descriptor)
-            .context("a render pass of the draft look")?;
+            .context("a render pass of the draft look")
+    }
+
+    /// The pass in an encoder of its target: after what is in it, which it reads where it writes.
+    fn run(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        more: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>),
+    ) {
         encoder.setRenderPipelineState(self.pipeline);
         if let Some(rows) = self.rows {
             encoder.setScissorRect(rows);
         }
-        more(&encoder);
+        more(encoder);
         // SAFETY: `uniforms` is live for the call, which copies its bytes into the slot the passes read (VulpineEffect at
         // buffer 0); the maps are retained by the command buffer; three vertices cover the target.
         unsafe {
@@ -970,7 +1012,5 @@ impl Pass<'_> {
             }
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
-        encoder.endEncoding();
-        Ok(())
     }
 }

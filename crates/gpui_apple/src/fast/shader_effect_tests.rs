@@ -586,6 +586,9 @@ impl Picture {
                 && pen.all(|p| p == [0, 0, 0, 255])
                 && near(&drawn[under * row..], &below[under * row..])
         };
+        if drawn == self.drawing {
+            return Some(self.size.1);
+        }
         let whole = self.size.1.div_ceil(16);
         (0..=whole)
             .map(|at| (at * 16).min(self.size.1))
@@ -612,7 +615,7 @@ fn pictures() -> Result<[Picture; 3]> {
 
 /// A page that beats: the pen goes over it from the top, and starts again when it is through. Every row on screen is the CPU
 /// rule's of one picture, the one the pen started on above it and the one before that below it, with one border; the first
-/// drawing goes over the wash. Once the beats stop, the last picture is drawn and no frame is wanted.
+/// drawing goes over the wash of its own picture. Once the beats stop, the last picture is drawn and no frame is wanted.
 #[test]
 fn draft_goes_over_the_drawing_before_with_one_border() -> Result<()> {
     let pictures = pictures()?;
@@ -631,7 +634,7 @@ fn draft_goes_over_the_drawing_before_with_one_border() -> Result<()> {
             let picture = &pictures[now];
             let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
             let shows = |above: usize, below: Option<usize>| {
-                let under = below.map_or(&picture.wash, |k| &pictures[k].drawing);
+                let under = below.map_or(&pictures[above].wash, |k| &pictures[k].drawing);
                 pictures[above].over(under, &drawn)
             };
             let goes_on = |above: &usize| {
@@ -644,9 +647,18 @@ fn draft_goes_over_the_drawing_before_with_one_border() -> Result<()> {
                 (above, rows) = found;
             } else {
                 // a new drawing: over the one before it, which was done, or the first of all
+                let differs = |k: usize| {
+                    let rows = drawn
+                        .chunks(800 * 4)
+                        .zip(pictures[k].drawing.chunks(800 * 4));
+                    let mut rows = rows.enumerate().filter(|(_, (a, b))| a != b);
+                    (rows.next().map(|(y, _)| y), rows.last().map(|(y, _)| y))
+                };
                 assert!(
                     rows == 0 || rows == 600,
-                    "beat {beat}, frame {at}: {rows} rows, then another"
+                    "beat {beat}, frame {at} of {now}: {rows} rows of {above} over {below:?}, then another; it is none of them \
+                     from the rows {:?}",
+                    [0, 1, 2].map(differs)
                 );
                 let before = (rows == 600).then_some(above).or(below);
                 let found = (0..3).find_map(|k| shows(k, before).map(|rows| (k, rows)));
@@ -802,15 +814,24 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
         let (up, down) = (draft(size, rule, UP), draft(size, rule, PEN));
         let short = name.rsplit('/').next().unwrap_or(name);
         MAP_BYTES.set(0);
-        let mut show = |what: &str, held: bool, mut all: Vec<(f64, f64)>| {
+        let mut show = |what: &str, held: bool, mut all: Vec<(f64, f64, u32)>| {
             let mut load = [0f64; 3];
             // SAFETY: `load` has room for the three averages asked for.
             unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
             let slow: Vec<_> = all
                 .iter()
                 .enumerate()
-                .filter(|(_, (ms, _))| *ms > 6.0)
-                .map(|(at, (ms, own))| format!("{at}: {ms:.2} (own {own:.2})"))
+                .filter(|(_, (ms, _, _))| *ms > 6.0)
+                .map(|(at, (ms, own, weight))| {
+                    let near = all[at.saturating_sub(4)..(at + 5).min(all.len())].iter();
+                    let near: Vec<_> = near
+                        .map(|(ms, own, weight)| format!("{:.1}/{}", ms - own, weight / 1000))
+                        .collect();
+                    format!(
+                        "{at}: {ms:.2} (own {own:.2}, strip of {}k, about it {near:?})",
+                        weight / 1000
+                    )
+                })
                 .collect();
             all.sort_by(|a, b| a.0.total_cmp(&b.0));
             let at = |q: f64| all[((all.len() - 1) as f64 * q).round() as usize].0;
@@ -828,22 +849,24 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
                 over.push(format!("{short} {what}: {:.2}", at(1.0)));
             }
         };
-        let cost = |bytes: &mut [u8], effect: &Effect| -> Result<(f64, f64)> {
+        let cost = |bytes: &mut [u8], effect: &Effect| -> Result<(f64, f64, u32)> {
             STRIPS.lock().unwrap().clear();
             let own = paced(|| run(&renderer, size, bytes, effect, None))?;
             let mut ms = (own.end - own.start) * 1000.0;
             let own_ms = ms;
-            for (ran, _) in std::mem::take(&mut *STRIPS.lock().unwrap()) {
+            let mut weight = 0;
+            for (ran, one) in std::mem::take(&mut *STRIPS.lock().unwrap()) {
                 // Metal runs buffers beside each other: what they share is counted once.
                 let shared = (ran.end.min(own.end) - ran.start.max(own.start)).max(0.0);
                 ms += (ran.end - ran.start - shared) * 1000.0;
+                weight += one;
             }
             anyhow::ensure!(ms <= 50.0, "a frame of {ms:.1} ms: stopped");
-            anyhow::ensure!(started.elapsed().as_secs() < 50, "stopped after 50 s");
-            Ok((ms, own_ms))
+            anyhow::ensure!(started.elapsed().as_secs() < 80, "stopped after 80 s");
+            Ok((ms, own_ms, weight))
         };
         let mut moving = [Vec::new(), Vec::new()];
-        for turn in 0..200 {
+        for turn in 0..1200 {
             let which = usize::from(matches!(turn % 4, 1 | 2));
             // the page moves on: eight pixels a frame to the left
             bytes.rotate_left(4 * 8);
@@ -880,7 +903,7 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
             );
             show(&format!("draft, pen down, {what}"), true, drawing);
         }
-        println!("{short}: {} bytes of maps made in all", MAP_BYTES.get());
+        println!("{short}: {} MB of maps made in all", MAP_BYTES.get() >> 20);
     }
     assert!(over.is_empty(), "over 8 ms: {over:?}");
     Ok(())
