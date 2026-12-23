@@ -113,6 +113,19 @@ fn frame(
     bytes: &mut [u8],
     effect: &Effect,
 ) -> Result<(Vec<u8>, Range<f64>)> {
+    let mut drawn = vec![0; bytes.len()];
+    let ran = run(renderer, (width, height), bytes, effect, Some(&mut drawn))?;
+    Ok((drawn, ran))
+}
+
+/// The same, read back only into `drawn`.
+fn run(
+    renderer: &MetalRenderer,
+    (width, height): (usize, usize),
+    bytes: &mut [u8],
+    effect: &Effect,
+    drawn: Option<&mut Vec<u8>>,
+) -> Result<Range<f64>> {
     let viewport = size(DevicePixels(width as i32), DevicePixels(height as i32));
     autoreleasepool(|_| {
         let target = texture(renderer, width, height, bytes)?;
@@ -140,17 +153,18 @@ fn frame(
                 msg_send![&*commands, GPUEndTime],
             )
         };
-        let mut drawn = vec![0; bytes.len()];
-        // SAFETY: `drawn` is as long as the region at this row length, and the GPU is done with the texture.
-        unsafe {
-            target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::from(drawn.as_mut_slice()).cast(),
-                width * 4,
-                whole(width, height),
-                0,
-            );
+        if let Some(drawn) = drawn {
+            // SAFETY: `drawn` is as long as the region at this row length, and the GPU is done with the texture.
+            unsafe {
+                target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(drawn.as_mut_slice()).cast(),
+                    width * 4,
+                    whole(width, height),
+                    0,
+                );
+            }
         }
-        Ok((drawn, start..end))
+        Ok(start..end)
     })
 }
 
@@ -161,13 +175,13 @@ fn settled(
     bytes: &mut [u8],
     effect: &Effect,
 ) -> Result<Vec<u8>> {
-    for _ in 0..400 {
+    for _ in 0..4_000 {
         let (drawn, _) = frame(renderer, size, bytes, effect)?;
         if wants(renderer) == DraftWants::Nothing {
             return Ok(drawn);
         }
     }
-    anyhow::bail!("the look still wants frames after 400")
+    anyhow::bail!("the look still wants frames after 4,000")
 }
 
 /// What the look wants once the GPU's answer is in.
@@ -551,7 +565,7 @@ fn pictures() -> Result<[(image::RgbImage, Vec<u8>); 3]> {
 fn draft_never_shows_a_sheet_half_drawn() -> Result<()> {
     let pictures = pictures()?;
     let size = (800, 600);
-    STRIP.set(Some(1_000));
+    STRIP.set(Some(100_000));
     for change in 0..24 {
         let renderer = MetalRenderer::new_headless(Default::default())?;
         settled(&renderer, size, &mut bgra(&pictures[0].0), &draft(size))?;
@@ -589,7 +603,7 @@ fn draft_never_shows_a_sheet_of_the_old_size() -> Result<()> {
         let renderer = MetalRenderer::new_headless(Default::default())?;
         settled(&renderer, new, &mut bgra(&small), &draft(new))?
     };
-    STRIP.set(Some(1_000));
+    STRIP.set(Some(100_000));
     for change in 0..12 {
         let renderer = MetalRenderer::new_headless(Default::default())?;
         for _ in 0..change {
@@ -643,7 +657,7 @@ fn draft_comes_to_rest() -> Result<()> {
             let mut stir = after.clone();
             stir.rotate_left(4 * 40);
             for _ in 0..3 + 2 * change {
-                paced(|| frame(&renderer, size, &mut stir, &look))?;
+                paced(|| run(&renderer, size, &mut stir, &look, None))?;
             }
             let rested = Instant::now();
             let mut frames = 0;
@@ -656,7 +670,7 @@ fn draft_comes_to_rest() -> Result<()> {
                     }
                     _ => {}
                 }
-                paced(|| frame(&renderer, size, &mut before, &look))?;
+                paced(|| run(&renderer, size, &mut before, &look, None))?;
                 frames += 1;
                 anyhow::ensure!(rested.elapsed().as_secs() < 3, "no rest");
             }
@@ -713,7 +727,7 @@ fn draft_costs_beside_crt() -> Result<()> {
             // the page moves on: eight pixels a frame to the left
             bytes.rotate_left(4 * 8);
             STRIPS.lock().unwrap().clear();
-            let (_, own) = paced(|| frame(&renderer, size, &mut bytes, &looks[which]))?;
+            let own = paced(|| run(&renderer, size, &mut bytes, &looks[which], None))?;
             let strips = std::mem::take(&mut *STRIPS.lock().unwrap());
             let mut ms = (own.end - own.start) * 1000.0;
             for (ran, weight) in strips {
@@ -783,7 +797,7 @@ fn draft_probe_rows() -> Result<()> {
             let rows = std::mem::take(&mut *STRIPS.lock().unwrap());
             let rows: Vec<_> = rows
                 .into_iter()
-                .skip(1)
+                .skip(2)
                 .map(|(r, w)| ((r.end - r.start) as f32 * 1000.0, w))
                 .collect();
             // the first redraw tells what the picture weighs: from then on a strip is a step

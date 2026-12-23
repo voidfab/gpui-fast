@@ -81,20 +81,16 @@ const SETTLE: usize = 8;
 const INK: usize = 9;
 
 /// The costly passes in their order, each over the whole picture before the next: the pass, the first place it asks, and
-/// what a unit of a row's weight counts in it.
-const STEPS: [(usize, u32, u32); 12] = [
-    (MARK, 0, 1),
+/// what a unit of a row's weight counts in it, as measured on two whole pages (2, 2, 11, 3 and 6 ms of GPU).
+const STEPS: [(usize, u32, u32); 8] = [
+    (MARK, 0, 2),
     (ASK, 0, 1),
-    (ASK, 2, 1),
     (ASK, 4, 1),
-    (ASK, 6, 1),
     (ASK, 8, 1),
-    (ASK, 10, 1),
     (ASK, 12, 1),
-    (ASK, 14, 1),
-    (SHAPE, 0, 1),
-    (SETTLE, 0, 1),
-    (INK, 0, 1),
+    (SHAPE, 0, 5),
+    (SETTLE, 0, 2),
+    (INK, 0, 3),
 ];
 
 /// What the draft look wants of the app.
@@ -202,6 +198,9 @@ struct Sheet {
 struct Redraw {
     luma: Map,
     rule: Uniforms,
+    tiles: Vec<Map>,
+    /// The weighing's own map and its answer, until it is sent.
+    weighed: Option<(Map, Buffer)>,
     rings: Vec<Map>,
     small: Map,
     marks: Map,
@@ -298,7 +297,6 @@ impl Desks {
         device: &ProtocolObject<dyn MTLDevice>,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         size: (usize, usize),
-        uniforms: &Uniforms,
     ) -> Result<Option<Frame>> {
         let Some(pipelines) = pipelines(device) else {
             return Ok(None);
@@ -418,7 +416,7 @@ impl Desk {
 }
 
 impl Redraw {
-    /// Takes up the picture of `luma`: all that is quick, and what each row will cost.
+    /// Takes up the picture of `luma`: what its tiles hold.
     fn begin(
         device: &ProtocolObject<dyn MTLDevice>,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
@@ -433,52 +431,82 @@ impl Redraw {
             formats.map(|format| map(device, *format, size)).collect()
         };
         let one = |index: usize, size: (usize, usize)| map(device, PASSES[index].1[0], size);
-        let tiles = maps(TILES, tiled)?;
-        let rings = maps(RINGS, tiled)?;
-        let small = one(SMALLS, (width.div_ceil(SMALL), height.div_ceil(SMALL)))?;
-        let weighed = one(WEIGH, tiled)?;
-        // The marks reach one pixel past the picture: the ink of a pixel reads those beside it.
-        let marks = one(MARK, (width + 2, height + 2))?;
-        let ink = one(INK, (width, height))?;
-        let weights = shared(device, 4 * tiled.1)?;
+        let redraw = Self {
+            tiles: maps(TILES, tiled)?,
+            rings: maps(RINGS, tiled)?,
+            small: one(SMALLS, (width.div_ceil(SMALL), height.div_ceil(SMALL)))?,
+            weighed: Some((one(WEIGH, tiled)?, shared(device, 4 * tiled.1)?)),
+            // The marks reach one pixel past the picture: the ink of a pixel reads those beside it.
+            marks: one(MARK, (width + 2, height + 2))?,
+            ink: one(INK, (width, height))?,
+            luma,
+            rule,
+            rows: Arc::new(Mutex::new(None)),
+            done: 0,
+        };
         let commands = queue
             .commandBuffer()
             .context("a command buffer of the draft look")?;
-        let pass = |index: usize, into: &[Map], from: &[&ProtocolObject<dyn MTLTexture>]| {
-            Pass {
-                pipeline: &pipelines[index],
-                uniforms: &rule,
-                into,
-                from,
-                rows: None,
-                begins: true,
-            }
-            .draw(&commands, |encoder| {
-                // SAFETY: the buffer has a word for each row of tiles, which only the weighing writes; the command buffer
-                // retains it.
-                unsafe { encoder.setFragmentBuffer_offset_atIndex(Some(&weights), 0, 1) };
-            })
-        };
-        pass(TILES, &tiles, &[&luma])?;
-        pass(RINGS, &rings, &[&tiles[0], &tiles[1]])?;
-        pass(SMALLS, std::slice::from_ref(&small), &[&luma])?;
-        pass(WEIGH, std::slice::from_ref(&weighed), &[&luma, &rings[0]])?;
-        let rows = Arc::new(Mutex::new(None));
-        let told = rows.clone();
+        let (small, luma) = (std::slice::from_ref(&redraw.small), &[&*redraw.luma]);
+        redraw.quick(pipelines, &commands, TILES, &redraw.tiles, luma, None)?;
+        redraw.quick(pipelines, &commands, SMALLS, small, luma, None)?;
+        when_done(&commands, |ran| note_run(ran, 0));
+        commands.commit();
+        Ok(redraw)
+    }
+
+    /// The frame after: what the tiles about each hold, and what each row will cost.
+    fn weigh(
+        &self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        pipelines: &[Pipeline],
+        weighed: &Map,
+        weights: Buffer,
+    ) -> Result<()> {
+        let commands = queue
+            .commandBuffer()
+            .context("a command buffer of the draft look")?;
+        let tiles: [&ProtocolObject<dyn MTLTexture>; 2] = [&self.tiles[0], &self.tiles[1]];
+        self.quick(pipelines, &commands, RINGS, &self.rings, &tiles, None)?;
+        self.quick(
+            pipelines,
+            &commands,
+            WEIGH,
+            std::slice::from_ref(weighed),
+            &[&self.luma, &self.rings[0]],
+            Some(&weights),
+        )?;
+        let rows = self.rows.clone();
         when_done(&commands, move |ran| {
             note_run(ran, 0);
-            *lock(&told) = Some(words(&weights).to_vec());
+            *lock(&rows) = Some(words(&weights).to_vec());
         });
         commands.commit();
-        Ok(Self {
-            luma,
-            rule,
-            rings,
-            small,
-            marks,
-            ink,
-            rows,
-            done: 0,
+        Ok(())
+    }
+
+    /// One of the quick passes, over all of its maps.
+    fn quick(
+        &self,
+        pipelines: &[Pipeline],
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        index: usize,
+        into: &[Map],
+        from: &[&ProtocolObject<dyn MTLTexture>],
+        weights: Option<&Buffer>,
+    ) -> Result<()> {
+        Pass {
+            pipeline: &pipelines[index],
+            uniforms: &self.rule,
+            into,
+            from,
+            rows: None,
+            begins: true,
+        }
+        .draw(commands, |encoder| {
+            // SAFETY: the buffer has a word for each row of tiles, which only the weighing writes; the command buffer
+            // retains it.
+            unsafe { encoder.setFragmentBuffer_offset_atIndex(weights.map(|w| &**w), 0, 1) };
         })
     }
 
@@ -490,6 +518,10 @@ impl Redraw {
         (width, height): (usize, usize),
         pace: &Arc<Mutex<Pace>>,
     ) -> Result<bool> {
+        if let Some((weighed, weights)) = self.weighed.take() {
+            self.weigh(queue, pipelines, &weighed, weights)?;
+            return Ok(false);
+        }
         let rows = lock(&self.rows);
         let Some(rows) = rows.as_ref() else {
             return Ok(false);

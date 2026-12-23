@@ -270,7 +270,7 @@ impl Effect {
         let size = (region.2, region.3);
         let device = &renderer.device;
         let mut desks = renderer.drafts.borrow_mut();
-        let frame = desks.frame(device, &renderer.command_queue, size, &uniforms);
+        let frame = desks.frame(device, &renderer.command_queue, size);
         let Some(frame) = frame
             .inspect_err(|error| warn_once(&error.to_string()))
             .unwrap_or_default()

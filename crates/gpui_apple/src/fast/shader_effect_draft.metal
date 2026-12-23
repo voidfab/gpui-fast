@@ -350,7 +350,7 @@ constant int LIGHT = 1002;   // its ink is light; DARK its ink is dark
 constant int SHAPED = 1004;  // and it is in a shape
 constant int LINED = 1006;   // and it is in none
 constant int DARK = 1;
-constant int PLACES = 2;     // that a step asks
+constant int PLACES = 4;     // that a step asks
 
 struct Place {
   int2 p;
@@ -381,7 +381,7 @@ fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e
   return r.tone != 0 && light != (r.tone == 1) ? ASKED : light ? LIGHT : LIGHT + DARK;
 }
 
-// The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here. Two of the
+// The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here. Four of the
 // sixteen places from `first`.
 fragment uint draft_ask(EffectVertex in [[stage_in]], uint mark [[color(0)]], constant VulpineEffect &e [[buffer(0)]],
                         constant uint &first [[buffer(1)]], Map luma [[texture(0)]], Map rings [[texture(1)]],
