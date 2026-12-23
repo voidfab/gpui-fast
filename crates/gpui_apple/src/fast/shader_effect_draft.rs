@@ -47,8 +47,8 @@ pub(super) const SOURCE: &str = concat!(
 pub(super) const REST: Duration = Duration::from_millis(200);
 /// How long the wash under the first drawing may stay the picture the drawing is made of: then it is the picture as it is.
 const HOLD: Duration = Duration::from_secs(3);
-/// The strips of a drawing at 60 frames a second or more, some 2.5 s of them.
-const STRIPS: f32 = 150.0;
+/// The strips of a drawing at 60 frames a second or more, some 2.4 s of them.
+const STRIPS: f32 = 140.0;
 /// The most GPU time a strip is to take, in ms: what a frame costs beside it is some 2.5.
 const STRIP_MS: f32 = 4.0;
 /// The least part of an even strip that one may be.

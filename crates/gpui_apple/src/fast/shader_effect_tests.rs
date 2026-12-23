@@ -898,6 +898,9 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
         };
         let rule = DRAWN[usize::from(name.contains("plain"))].1;
         let (up, down) = (draft(size, rule, UP), draft(size, rule, PEN));
+        // as the look draws it: with the carriage, but for every other frame of a page at rest
+        let mut rides = draft(size, rule, PEN);
+        rides.values[SLOTS * 4 - 1] = (PEN as f32 + 0.5) / 8.0;
         let short = name.rsplit('/').next().unwrap_or(name);
         MAP_BYTES.set(0);
         let mut show = |what: &str, held: bool, mut all: Vec<(f64, f64, u32)>| {
@@ -964,7 +967,7 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
         for (what, beats) in [("at rest", 0), ("beating", 6)] {
             let began = Instant::now();
             // the hand lets go
-            let mut drawing = vec![cost(&mut bytes, &down)?];
+            let mut drawing = vec![cost(&mut bytes, &rides)?];
             let mut beat = 0;
             loop {
                 if beat < beats && began.elapsed() >= Duration::from_millis(900) * beat {
@@ -980,13 +983,28 @@ fn draft_costs_pen_up_and_pen_down() -> Result<()> {
                         DraftWants::Frame => {}
                     }
                 }
-                drawing.push(cost(&mut bytes, &down)?);
+                let bare = beats == 0 && drawing.len() % 2 == 0;
+                drawing.push(cost(&mut bytes, if bare { &down } else { &rides })?);
             }
             let sheets = renderer.drafts.take().begun();
             println!(
                 "{short}: {what}, {sheets} drawings so far, {} ms",
                 began.elapsed().as_millis()
             );
+            if beats == 0 {
+                // the frame's own ms, with the carriage and without it, turn about
+                let own = |odd: usize| {
+                    let mut own: Vec<_> =
+                        drawing.iter().skip(odd).step_by(2).map(|d| d.1).collect();
+                    own.sort_by(f64::total_cmp);
+                    own[own.len() / 2]
+                };
+                println!(
+                    "{short}: the frame itself {:.3} ms with the carriage, {:.3} without (medians)",
+                    own(1),
+                    own(0)
+                );
+            }
             show(&format!("draft, pen down, {what}"), true, drawing);
         }
         println!("{short}: {} MB of maps made in all", MAP_BYTES.get() >> 20);
