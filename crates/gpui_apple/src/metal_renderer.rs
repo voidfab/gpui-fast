@@ -2283,6 +2283,20 @@ mod tests {
             .expect("the reading thread")?;
         assert_eq!(read, at_once);
         assert_ne!(other, at_once);
+
+        // Two frames in flight, collected in either order: neither draws from the other's buffers or texture.
+        for last_first in [false, true] {
+            let first = renderer.render_scene_to_image_later(&red, side)?;
+            let second = renderer.render_scene_to_image_later(&blue, side)?;
+            let (first, second) = if last_first {
+                let second = second()?;
+                (first()?, second)
+            } else {
+                (first()?, second()?)
+            };
+            assert_eq!(first, at_once, "the first frame, last first: {last_first}");
+            assert_eq!(second, other, "the second frame, last first: {last_first}");
+        }
         Ok(())
     }
 
