@@ -201,31 +201,47 @@ pub fn draft_wants() -> DraftWants {
 }
 
 /// The most a strip may weigh (`draft_weigh`'s weight): less at once after one that took too long, more by and by after
-/// short ones. The clock of a GPU changes under it, so it is steered by the last strips and is no constant.
+/// short ones. The clock of a GPU changes under it, so it is steered by the last strips and is no constant. A weight is worth
+/// five times more GPU in one part of a page than in another, so what the dearest took of late bounds it as well, and until
+/// a whole drawing has been seen the strips are small.
 #[derive(Debug, Default)]
-struct Pace(Option<f32>);
+struct Pace {
+    most: Option<f32>,
+    /// The most ms that a unit of weight took, fading.
+    dearest: f32,
+    /// A drawing has been drawn to its end.
+    seen: bool,
+}
 
 impl Pace {
-    /// The most a strip of a picture that weighs `whole` may; the first ever is a small part of it.
+    /// The most a strip of a picture that weighs `whole` may.
     fn strip(&mut self, whole: u32) -> u32 {
-        *self.0.get_or_insert(whole as f32 / 80.0) as u32
+        let small = whole as f32 / 200.0;
+        let most = self.most.get_or_insert(small);
+        if !self.seen {
+            *most = most.min(small);
+        }
+        *most as u32
     }
 
     fn took(&mut self, ms: f32, weight: u32) {
-        let Some(most) = &mut self.0 else {
+        let (Some(most), true) = (&mut self.most, weight > 0) else {
             return;
         };
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let aim = weight as f32 * STRIP_MS / ms;
+        let weight = weight as f32;
+        self.dearest = (self.dearest * 0.995).max(ms / weight);
+        let aim = weight * STRIP_MS / ms;
         if ms > STRIP_MS {
             // Not below a third at once: one slow strip may be another app's work on the GPU.
-            *most = most.min(aim.max(*most / 3.0)).max(1.0);
-        } else if weight as f32 > *most * 0.6 {
+            *most = most.min(aim.max(*most / 3.0));
+        } else if weight > *most * 0.6 {
             // A strip that ended with its picture says nothing of a full one.
             *most = most.max(aim.min(*most * 1.5));
         }
+        *most = most.min(1.5 * STRIP_MS / self.dearest).max(1.0);
     }
 }
 
@@ -654,15 +670,16 @@ impl Plate {
         let weight = work.turns(
             &commands, pipelines, &self.luma, &self.ink, &self.rule, size, &rows, pace,
         )?;
-        let pace = pace.clone();
+        let timed = pace.clone();
         when_done(&commands, move |ran| {
-            lock(&pace).took(((ran.end - ran.start) * 1000.0) as f32, weight);
+            lock(&timed).took(((ran.end - ran.start) * 1000.0) as f32, weight);
             note_run(ran, weight);
         });
         commands.commit();
         if work.done == STEPS.len() * rows.len() {
             // The command buffers keep what they still read.
             self.work = None;
+            lock(&pace).seen = true;
         }
         Ok(())
     }
