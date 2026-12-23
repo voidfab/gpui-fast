@@ -4,17 +4,13 @@
 // The rule is vulpine-gpui-looks' `draft`, in the same whole numbers on 8-bit luma: read that file for the why of each
 // step. shader_effect_tests.rs holds the ink of a card to the CPU rule's.
 //
-// The rule asks, pixel by pixel, whether a square of ink that wide has the pixel in it, or a run that long. Asked of
-// every pixel afresh that is thousands of reads. But "all of a square is at least v" is the square's darkest pixel, and
-// "some square with the pixel in it" the lightest of those: a minimum filter and then a maximum filter, once for the whole
-// picture, and the question is one read against the pixel's own level. So:
-//   luma, tiles   the luma and its inverse (light ink and dark ink are then one question), and where the picture is flat
-//   filter_1..4   the five openings: the square, the half square, the square on its corner, the level and the upright run
-//   mark          what each pixel is part of
-//   vulpine_draft_fragment   the ink, on the frame
-// The filters lie on the picture with PAD of its own rim around it: past that nothing they answer changes.
+// The rule asks whether a square of ink has the pixel in it, or a run that long: thousands of reads, if every pixel asks
+// all of it. But few pixels do (about one in eight of a page is ink), most of those are thin strokes that a run of a few
+// reads settles, and a square is found in rows of bits, four pixels to a gather. So:
+//   draft_luma, draft_tiles, draft_rings   the luma, and where the picture is too even to have ink
+//   draft_mark                             what each pixel is part of, the costly questions last
+//   vulpine_draft_fragment                 the ink, on the frame
 
-constant int PAD = 40;
 constant int TILE = 16;
 constant int FULL_STROKE = 96;
 constant int FAINT = 4;
@@ -47,32 +43,20 @@ static Rule rule_of(constant VulpineEffect &e) {
               int(e.tone.z), int(e.tone.w), int(e.ground.w)};
 }
 
-// The sides of the filters' windows, in pixels: a run is cut in pieces of `piece`.
-struct Windows {
-  int square, half_square, corner, run, piece;
-};
-
-static Windows windows_of(Rule r) {
-  int run = 3 * r.reach + 1;
-  return Windows{r.reach + 1, (r.reach + 1) / 2 + 1, (r.reach * 5 + 3) / 7 + 1, run, int(ceil(sqrt(float(run))))};
+static float4 at(Map map, int2 p) {
+  return map.read(uint2(clamp(p, int2(0), int2(map.get_width(), map.get_height()) - 1)), 0);
 }
 
-static float2 at(Map map, int2 p) {
-  return map.read(uint2(clamp(p, int2(0), int2(map.get_width(), map.get_height()) - 1)), 0).rg;
-}
-
-static int2 whole(float2 v) { return int2(round(v * 255.0f)); }
+static int whole(float v) { return int(round(v * 255.0f)); }
 
 vertex EffectVertex draft_pass_vertex(uint id [[vertex_id]]) {
   return EffectVertex{float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0)};
 }
 
-fragment float2 draft_luma(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
-                           Map copy [[texture(0)]]) {
-  int2 p = clamp(int2(in.position.xy) - PAD, int2(0), int2(e.region.zw) - 1);
+fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]]) {
+  int2 p = int2(in.position.xy);
   int3 v = int3(round(clamp(copy.read(uint2(p), 0).rgb, 0.0f, 1.0f) * 255.0f));
-  int luma = (54 * v.r + 183 * v.g + 19 * v.b) >> 8;
-  return float2(luma, 255 - luma) / 255.0f;
+  return float((54 * v.r + 183 * v.g + 19 * v.b) >> 8) / 255.0f;
 }
 
 // The darkest and the lightest of a tile.
@@ -88,227 +72,200 @@ fragment float2 draft_tiles(EffectVertex in [[stage_in]], Map luma [[texture(0)]
   return ends;
 }
 
-// The same with the tiles beside it (rg), and with three rings of them (ba): what a pixel of the tile can read of the
-// near places and the squares, and of the long runs.
+// The same with the tiles beside it (rg), which is all a pixel of the tile can read of the near places, and its own (ba).
 fragment float4 draft_rings(EffectVertex in [[stage_in]], Map tiles [[texture(0)]]) {
   int2 p = int2(in.position.xy);
-  float4 ends = float4(1.0, 0.0, 1.0, 0.0);
-  for (int y = -3; y <= 3; ++y) {
-    for (int x = -3; x <= 3; ++x) {
-      float2 v = at(tiles, p + int2(x, y));
-      ends.ba = float2(min(ends.b, v.x), max(ends.a, v.y));
-      if (max(abs(x), abs(y)) <= 1) ends.rg = float2(min(ends.r, v.x), max(ends.g, v.y));
-    }
+  float2 own = at(tiles, p).rg;
+  float2 ends = own;
+  for (int k = 0; k < 9; ++k) {
+    float2 v = at(tiles, p + int2(k % 3, k / 3) - 1).rg;
+    ends = float2(min(ends.x, v.x), max(ends.y, v.y));
   }
-  return ends;
+  return float4(ends, own);
 }
 
-struct Filters {
-  float2 square [[color(0)]];
-  float2 half_square [[color(1)]];
-  float2 corner [[color(2)]];
-  float2 level [[color(3)]];
-  float2 upright [[color(4)]];
+constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::nearest);
+
+// Ink at one level: the places as light as that (sign 1), or as dark (sign -1).
+struct Ink {
+  Map luma;
+  float sign;
+  float bar;
+
+  bool on(int2 p) const { return sign * at(luma, p).r >= bar; }
+
+  // How far it is ink from `p` along `step`, `most` at the most. `p` itself is not asked.
+  int run(int2 p, int2 step, int most) const {
+    int n = 0;
+    while (n < most && on(p + (n + 1) * step)) ++n;
+    return n;
+  }
+
+  // A run of more than `most` has `p` in it.
+  bool stem(int2 p, int2 step, int most) const {
+    int one = run(p, step, most);
+    return one >= most || one + run(p, -step, most - one) >= most;
+  }
+
+  // Which of `n` places along `step` from `p` are ink, the first the lowest bit; and of the line below them.
+  uint2 pair_of_rows(int2 p, int n) const {
+    float2 unit = 1.0f / float2(luma.get_width(), luma.get_height());
+    uint2 rows = 0;
+    for (int x = 0; x < n; x += 2) {
+      // a gather is the texels (0, 1), (1, 1), (1, 0), (0, 0)
+      float4 four = luma.gather(edge, float2(p + int2(x + 1, 1)) * unit);
+      uint4 on = uint4(sign * four >= bar);
+      rows |= uint2(on.w | on.z << 1, on.x | on.y << 1) << x;
+    }
+    return rows;
+  }
+
+  // A square of ink `side` wide has `p`, which is ink, in it. Every row of such a square has a place over or under `p`, so
+  // only the rows its upright run goes through are read.
+  bool square(int2 p, int side) const {
+    int far = side - 1;
+    int left = run(p, int2(-1, 0), far);
+    if (left + run(p, int2(1, 0), far) < far) return false;
+    int up = run(p, int2(0, -1), far);
+    int tall = up + run(p, int2(0, 1), far) + 1;
+    if (tall < side) return false;
+    uint keep = (1u << (2 * far + 1)) - 1;
+    uint rows[26];
+    for (int y = 0; y < tall; y += 2) {
+      uint2 two = pair_of_rows(p + int2(-far, y - up), 2 * far + 1) & keep;
+      rows[y] = two.x;
+      rows[y + 1] = two.y;
+    }
+    return holds(rows, tall, side);
+  }
+
+  // The same of a square on its corner, the rows along one diagonal and the columns along the other.
+  bool corner(int2 p, int side) const {
+    int2 rising = int2(1, -1), falling = int2(1, 1);
+    int far = side - 1;
+    if (!on(p)) return false;
+    int left = run(p, -rising, far);
+    int wide = left + run(p, rising, far) + 1;
+    if (wide < side) return false;
+    int up = run(p, -falling, far);
+    int tall = up + run(p, falling, far) + 1;
+    if (tall < side) return false;
+    uint rows[26];
+    for (int y = 0; y < tall; ++y) {
+      int2 from = p + (y - up) * falling - left * rising;
+      uint row = 0;
+      for (int x = 0; x < wide; ++x) row |= uint(on(from + x * rising)) << x;
+      rows[y] = row;
+    }
+    return holds(rows, tall, side);
+  }
+
+  // `side` rows on end have `side` bits on end in the same place: a bit left after `n` halvings stands for 2^n on end.
+  static bool holds(thread uint *rows, int tall, int side) {
+    int have = 1;
+    for (; have < side;) {
+      int more = min(have, side - have);
+      tall -= more;
+      for (int y = 0; y < tall; ++y) {
+        uint row = rows[y] & rows[y + more];
+        rows[y] = row & (row >> more);
+      }
+      have += more;
+    }
+    uint any = 0;
+    for (int y = 0; y < tall; ++y) any |= rows[y];
+    return any != 0;
+  }
+
+  // Within three reaches from side to side along `axis`, and as narrow all along the other.
+  bool narrow_along(int2 p, int2 axis, int reach) const {
+    if (stem(p, axis, 3 * reach)) return false;
+    for (int way = -3; way <= 3; way += 6) {
+      for (int k = 1; k <= 2 * reach / 3; ++k) {
+        int2 q = p + k * way * axis.yx;
+        if (!on(q)) break;
+        if (stem(q, axis, 3 * reach)) return false;
+      }
+    }
+    return true;
+  }
+
+  bool cell(int2 p, int reach) const {
+    return narrow_along(p, int2(1, 0), reach) || narrow_along(p, int2(0, 1), reach);
+  }
+
+  // A square of it has `p` in it and it is no cell. A tile is wider than the square and three are longer than a cell, so
+  // on a plain ground the tiles say so.
+  bool wide(Map rings, int2 p, int reach) const {
+    if (!on(p)) return false;
+    int2 tile = p / TILE;
+    int2 cross[5] = {int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    bool all = true;
+    for (int k = 0; k < 5 && all; ++k) {
+      float2 ends = at(rings, tile + cross[k]).ba;
+      all = min(sign * ends.x, sign * ends.y) >= bar;
+    }
+    return all || (!cell(p, reach) && square(p, reach + 1));
+  }
 };
 
-static float2 least(Map map, int2 p, int2 step, int count) {
-  float2 v = 1.0;
-  for (int k = 0; k < count; ++k) v = min(v, at(map, p + k * step));
-  return v;
-}
-
-static float2 most(Map map, int2 p, int2 step, int count) {
-  float2 v = 0.0;
-  for (int k = 0; k < count; ++k) v = max(v, at(map, p - k * step));
-  return v;
-}
-
-// A run's second half: the pieces that cover it, the last one moved back to end where the run ends.
-static float2 least_pieces(Map map, int2 p, int2 step, Windows w) {
-  float2 v = 1.0;
-  for (int k = 0; k < w.run; k += w.piece) v = min(v, at(map, p + min(k, w.run - w.piece) * step));
-  return v;
-}
-
-static float2 most_pieces(Map map, int2 p, int2 step, Windows w) {
-  float2 v = 0.0;
-  for (int k = 0; k < w.run; k += w.piece) v = max(v, at(map, p - min(k, w.run - w.piece) * step));
-  return v;
-}
-
-// Where all a filter can reach is one level, the filter is that level.
-struct Flat {
-  bool near, far;
-  float2 level;
-};
-
-static Flat flat_at(Map rings, Map luma, int2 p) {
-  float4 ends = rings.read(uint2(p / TILE), 0);
-  Flat flat = {ends.r == ends.g, ends.b == ends.a, float2(0.0)};
-  if (flat.near) flat.level = at(luma, p);
-  return flat;
-}
-
-#define FILTER_INPUTS                                                                                             \
-  EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],                 \
-      Map rings [[texture(1)]], Map square [[texture(2)]], Map half_square [[texture(3)]],                        \
-      Map corner [[texture(4)]], Map level [[texture(5)]], Map upright [[texture(6)]]
-
-fragment Filters draft_filter_1(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
-                                Map luma [[texture(0)]], Map rings [[texture(1)]]) {
-  int2 p = int2(in.position.xy);
-  Windows w = windows_of(rule_of(e));
-  Flat flat = flat_at(rings, luma, p);
-  Filters out = {flat.level, flat.level, flat.level, flat.level, flat.level};
-  if (!flat.near) {
-    // one row for the three that begin along it
-    float2 v = 1.0;
-    int longest = max(w.square, w.piece);
-    for (int k = 1; k <= longest; ++k) {
-      v = min(v, at(luma, p + int2(k - 1, 0)));
-      if (k == w.square) out.square = v;
-      if (k == w.half_square) out.half_square = v;
-      if (k == w.piece) out.level = v;
-    }
-    out.corner = least(luma, p, int2(1, -1), w.corner);
-    out.upright = least(luma, p, int2(0, 1), w.piece);
-  }
-  return out;
-}
-
-fragment Filters draft_filter_2(FILTER_INPUTS) {
-  int2 p = int2(in.position.xy);
-  Windows w = windows_of(rule_of(e));
-  Flat flat = flat_at(rings, luma, p);
-  Filters out = {flat.level, flat.level, flat.level, flat.level, flat.level};
-  if (!flat.near) {
-    out.square = least(square, p, int2(0, 1), w.square);
-    out.half_square = least(half_square, p, int2(0, 1), w.half_square);
-    out.corner = least(corner, p, int2(1, 1), w.corner);
-  }
-  if (!flat.far) {
-    out.level = least_pieces(level, p, int2(1, 0), w);
-    out.upright = least_pieces(upright, p, int2(0, 1), w);
-  }
-  return out;
-}
-
-fragment Filters draft_filter_3(FILTER_INPUTS) {
-  int2 p = int2(in.position.xy);
-  Windows w = windows_of(rule_of(e));
-  Flat flat = flat_at(rings, luma, p);
-  Filters out = {flat.level, flat.level, flat.level, flat.level, flat.level};
-  if (!flat.near) {
-    out.square = most(square, p, int2(1, 0), w.square);
-    out.half_square = most(half_square, p, int2(1, 0), w.half_square);
-    out.corner = most(corner, p, int2(1, -1), w.corner);
-  }
-  if (!flat.far) {
-    out.level = most(level, p, int2(1, 0), w.piece);
-    out.upright = most(upright, p, int2(0, 1), w.piece);
-  }
-  return out;
-}
-
-fragment Filters draft_filter_4(FILTER_INPUTS) {
-  int2 p = int2(in.position.xy);
-  Windows w = windows_of(rule_of(e));
-  Flat flat = flat_at(rings, luma, p);
-  Filters out = {flat.level, flat.level, flat.level, flat.level, flat.level};
-  if (!flat.near) {
-    out.square = most(square, p, int2(0, 1), w.square);
-    out.half_square = most(half_square, p, int2(0, 1), w.half_square);
-    out.corner = most(corner, p, int2(1, 1), w.corner);
-  }
-  if (!flat.far) {
-    out.level = most_pieces(level, p, int2(1, 0), w);
-    out.upright = most_pieces(upright, p, int2(0, 1), w);
-  }
-  return out;
-}
-
-// Ink on one side of a level: the places where twice the luma (side 0) or its inverse (side 1) is `bar` or more.
-struct Side {
-  int side;
-  int bar;
-
-  bool on(Map map, int2 p) const { return 2 * whole(at(map, p))[side] >= bar; }
-};
-
-// Within three reaches from side to side along `axis` (`runs` is that axis's opening), and as narrow all along the other.
-static bool narrow_along(Side s, Map luma, Map runs, int2 p, int2 axis, int reach) {
-  if (s.on(runs, p)) return false;
-  for (int way = -3; way <= 3; way += 6) {
-    for (int k = 1; k <= 2 * reach / 3; ++k) {
-      int2 q = p + k * way * axis.yx;
-      if (!s.on(luma, q)) break;
-      if (s.on(runs, q)) return false;
-    }
-  }
-  return true;
-}
-
-static bool cell(Side s, Map luma, Map level, Map upright, int2 p, int reach) {
-  return narrow_along(s, luma, level, p, int2(1, 0), reach) || narrow_along(s, luma, upright, p, int2(0, 1), reach);
-}
-
-static bool stem(Side s, Map luma, int2 p, int2 step, int most) {
-  int one = 0;
-  while (one < most && s.on(luma, p + (one + 1) * step)) ++one;
-  int two = 0;
-  while (one + two < most && s.on(luma, p - (two + 1) * step)) ++two;
-  return one + two >= most;
+// Ink as light, or as dark, as this: twice the luma, or its inverse, is `twice` or more.
+static Ink ink_from(Map luma, bool light, int twice) {
+  float least = float((twice + 1) / 2) - 0.5f;
+  return light ? Ink{luma, 1.0f, least / 255.0f} : Ink{luma, -1.0f, (least - 255.0f) / 255.0f};
 }
 
 // The darkest and the lightest around, and the far sixteen's sum.
 static int3 near(Map luma, int2 p, int around) {
-  int here = whole(at(luma, p)).x;
+  int here = whole(at(luma, p).r);
   int3 a = int3(here, here, 0);
   for (int k = 0; k < 16; ++k) {
     int2 d = NEAR[k];
-    int far = whole(at(luma, p + d * around / 9)).x;
-    int close = whole(at(luma, p + int2(-d.y * around / 27, d.x * around / 27))).x;
+    int far = whole(at(luma, p + d * around / 9).r);
+    int close = whole(at(luma, p + int2(-d.y * around / 27, d.x * around / 27)).r);
     a = int3(min(a.x, min(far, close)), max(a.y, max(far, close)), a.z + far);
   }
   return a;
 }
 
 // The marks lie on the picture with one pixel of its rim around it.
-fragment uint draft_mark(FILTER_INPUTS) {
-  int2 p = int2(in.position.xy) - 1 + PAD;
+fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
+                         Map rings [[texture(1)]]) {
+  int2 p = int2(in.position.xy) - 1;
   Rule r = rule_of(e);
-  float4 ends = rings.read(uint2(p / TILE), 0);
-  int range = int(round((ends.g - ends.r) * 255.0f));
-  if (range * 16 < 3 * max(r.threshold, 5)) return GROUND;
+  int faint = 3 * max(r.threshold, 5);
+  float4 ends = at(rings, max(p, 0) / TILE);
+  if (whole(ends.g - ends.r) * 16 < faint) return GROUND;
   int3 a = near(luma, p, r.around);
   int lo = a.x;
   int hi = a.y;
-  int here = whole(at(luma, p)).x;
+  int here = whole(at(luma, p).r);
+  auto is_ground = [&](int body) { return body * 16 < faint || body * FAINT < hi - lo; };
+  if (is_ground(max(here - lo, hi - here))) return GROUND;
   bool light = a.z < 8 * (lo + hi);
   bool named = r.tone == 1;
   if (r.tone != 0 && light != named) {
     // The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here.
-    Side ground = light ? Side{1, 511 - (lo + hi)} : Side{0, lo + hi};
+    Ink ground = ink_from(luma, !light, light ? 511 - (lo + hi) : lo + hi);
     bool open = false;
-    for (int k = 0; k < 16 && !open; ++k) {
-      int2 q = p + NEAR[k] * r.around / 9;
-      open = ground.on(square, q) && !cell(ground, luma, level, upright, q, r.reach);
-    }
+    for (int k = 0; k < 16 && !open; ++k) open = ground.wide(rings, p + NEAR[k] * r.around / 9, r.reach);
     if (!open) light = named;
   }
   int body = light ? here - lo : hi - here;
-  if (body * 16 < 3 * max(r.threshold, 5) || body * FAINT < hi - lo) return GROUND;
-  Side ink = light ? Side{0, body + 2 * lo} : Side{1, body + 2 * (255 - hi)};
-  bool shape = ink.on(square, p);
-  if (!shape && (ink.on(corner, p) || ink.on(corner, p + int2(1, 0)))) {
-    shape = !(stem(ink, luma, p, int2(1, 0), 3 * r.reach) || stem(ink, luma, p, int2(0, 1), 3 * r.reach) ||
-              stem(ink, luma, p, int2(1, 1), 2 * r.reach) || stem(ink, luma, p, int2(1, -1), 2 * r.reach));
+  if (is_ground(body)) return GROUND;
+  Ink ink = ink_from(luma, light, body + 2 * (light ? lo : 255 - hi));
+  bool shape = ink.square(p, r.reach + 1);
+  if (!shape) {
+    int side = (r.reach * 5 + 3) / 7 + 1;
+    shape = (ink.corner(p, side) || ink.corner(p + int2(1, 0), side)) &&
+            !(ink.stem(p, int2(1, 0), 3 * r.reach) || ink.stem(p, int2(0, 1), 3 * r.reach) ||
+              ink.stem(p, int2(1, 1), 2 * r.reach) || ink.stem(p, int2(1, -1), 2 * r.reach));
   }
   if (shape) {
-    if (body < HATCHED || !cell(ink, luma, level, upright, p, r.reach)) return PAPER;
+    if (body < HATCHED || !ink.cell(p, r.reach)) return PAPER;
     return body >= FILLED ? SOLID : HATCH;
   }
-  if (body < HATCHED && ink.on(half_square, p)) return PAPER;
+  if (body < HATCHED && ink.square(p, (r.reach + 1) / 2 + 1)) return PAPER;
   int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
   return STROKE + min(body * 255 / full, 255);
 }
@@ -319,7 +276,7 @@ struct Sheet {
   texture2d<uint> marks;
   Rule r;
 
-  int v(int2 p) const { return whole(at(luma, p + PAD)).x; }
+  int v(int2 p) const { return whole(at(luma, p).r); }
   int mark(int2 p) const { return int(marks.read(uint2(p + 1), 0).r); }
 
   bool steep(int2 p) const {
@@ -355,7 +312,7 @@ struct Sheet {
       crossed = ((2 * v(q) >= lo + hi) != here) && !solid(q) && (own || steep(q));
     }
     if (!crossed) return false;
-    int3 a = near(luma, p + PAD, r.around);
+    int3 a = near(luma, p, r.around);
     return (hi - lo) * FAINT >= a.y - a.x;
   }
 
@@ -403,10 +360,10 @@ fragment float4 vulpine_draft_fragment(EffectVertex in [[stage_in]], constant Vu
   float2 frag = in.position.xy;
   int2 p = int2(frag - e.region.xy);
   Sheet sheet = {luma, marks, rule_of(e)};
-  float4 ends = rings.read(uint2((p + PAD) / TILE), 0);
+  float4 ends = rings.read(uint2(p / TILE), 0);
   // As in `outline`: a tile this even has no line and no mark, and no shade either.
-  bool even = round((ends.g - ends.r) * 255.0f) * 8.0f < float(sheet.r.threshold);
-  float ink = even ? 0.0 : float(sheet.ink(p)) / 255.0;
+  bool blank = round((ends.g - ends.r) * 255.0f) * 8.0f < float(sheet.r.threshold);
+  float ink = blank ? 0.0 : float(sheet.ink(p)) / 255.0;
   float4 original = copy.read(uint2(p), 0);
   float amount = clamp(e.look.y, 0.0, 1.0);
   float4 color = float4(mix(original.rgb, mix(e.ground.rgb, e.crt.rgb, ink), amount), mix(original.a, 1.0, amount));
