@@ -30,7 +30,8 @@
 //!   threshold / 2040, shade / 255, line width / 2, the ground's tone / 2
 //!   (0 any, 1 dark, 2 light), reach / 12, hatch / 12, paper red, green,
 //!   blue, around / 24, ink red, green, blue, and the pen / 8: its line's
-//!   device px, 0 for a drawing that appears whole, 8 for none while the page moves. The whole numbers
+//!   device px (a half more: a carriage rides on it), 0 for a drawing that appears whole, 8 for none while the page
+//!   moves. The whole numbers
 //!   are vulpine-gpui-looks' `draft::InkRule`, in device pixels.
 //!
 //! A frame that cannot read its target (a framebuffer-only drawable), an empty
@@ -203,7 +204,7 @@ impl Effect {
                 whole(v[7], 12.0, 2.0),
             ];
             uniforms.ground = [v[8], v[9], v[10], whole(v[11], 24.0, 1.0)];
-            uniforms.crt = [v[12], v[13], v[14], whole(v[15], 8.0, 0.0)];
+            uniforms.crt = [v[12], v[13], v[14], (v[15] * 16.0).clamp(0.0, 16.0).round() / 2.0];
         }
         uniforms
     }
@@ -286,10 +287,10 @@ impl Effect {
         let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
         rebind(&encoder);
         if let Some(frame) = &frame {
-            // SAFETY: the two words are copied by the call, and the encoder retains the texture.
+            // SAFETY: the four words are copied by the call, and the encoder retains the texture.
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(&frame.below), 1);
-                encoder.setFragmentBytes_length_atIndex(NonNull::from(&frame.rows).cast(), 8, 1);
+                encoder.setFragmentBytes_length_atIndex(NonNull::from(&frame.rows).cast(), 16, 1);
             }
             draw_over(&encoder, pipeline, &uniforms, &frame.above);
         }

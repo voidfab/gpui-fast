@@ -562,7 +562,7 @@ static float wash(float luma, bool dark_page) {
 // The rows of the drawing over the group that the pen has done, its line, and what it has not come to: the drawing before, or
 // the wash. The group shows through by what the mix leaves.
 fragment float4 vulpine_draft_show(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
-                                   constant uint2 &rows [[buffer(1)]], Map above [[texture(0)]], Map below [[texture(1)]],
+                                   constant uint4 &rows [[buffer(1)]], Map above [[texture(0)]], Map below [[texture(1)]],
                                    constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
                                    constant uint &fast_clip_enabled [[buffer(29)]]) {
   float2 frag = in.position.xy;
@@ -573,7 +573,13 @@ fragment float4 vulpine_draft_show(EffectVertex in [[stage_in]], constant Vulpin
   }
   uint2 p = uint2(frag - e.region.xy);
   float drawn;
-  if (p.y < rows.x) {
+  // The carriage: a small frame on the line with a pen in its middle, in units of the line's width.
+  float line = floor(e.crt.w);
+  float2 off = rows.z == 0 ? float2(1e3) : abs(float2(p) + 0.5 - float2(rows.z, rows.x + line * 0.5)) / max(line, 1.0);
+  if (rows.x > 0 && off.x < 8.0 && off.y < 4.5 && off.x + off.y < 11.5) {
+    bool inside = off.x < 7.0 && off.y < 3.5 && off.x + off.y < 9.5;
+    drawn = !inside || off.y < 0.5 || dot(off, off) < 4.0 ? 1.0 : 0.0;
+  } else if (p.y < rows.x) {
     drawn = above.read(p, 0).r;
   } else if (rows.x > 0 && p.y < rows.x + uint(e.crt.w)) {
     drawn = 1.0;

@@ -1,5 +1,5 @@
 // vulpine (HFX29, HFX29c), not upstream: the draft look, a page as its own line drawing, laid down like a pen plotter's.
-//! The drawing costs some 100 ms of GPU, so it is laid down over [`PLOT`] or longer, a few steps of a row of tiles a frame,
+//! The drawing costs some 100 ms of GPU, so it is laid down in [`STRIPS`] or more, a few steps of a row of tiles a frame,
 //! from the top, with a line where the pen is. It is drawn from the picture as it was when the pen started, whatever moves
 //! since. When the pen is through and the picture is another by then, it starts at the top again on the new one, over the
 //! finished drawing: every row on screen is of one picture, and the pen is the border between the two.
@@ -45,12 +45,14 @@ pub(super) const SOURCE: &str = concat!(
 
 /// How long after the page last moved under the hand its first drawing begins.
 pub(super) const REST: Duration = Duration::from_millis(200);
-/// How long a drawing takes at least, so that the pen can be followed; a GPU that needs longer takes longer.
-const PLOT: Duration = Duration::from_millis(1300);
 /// How long the wash under the first drawing may stay the picture the drawing is made of: then it is the picture as it is.
 const HOLD: Duration = Duration::from_secs(3);
-/// The GPU time a strip aims at, in ms.
-const STRIP_MS: f32 = 2.4;
+/// The strips of a drawing at 60 frames a second or more, some 2.5 s of them.
+const STRIPS: f32 = 150.0;
+/// The most GPU time a strip is to take, in ms: what a frame costs beside it is some 2.5.
+const STRIP_MS: f32 = 4.0;
+/// The least part of an even strip that one may be.
+const LEAST: f32 = 0.25;
 /// Frames a drawing is kept that no group shows.
 const UNSEEN: u32 = 8;
 /// A tile's side, in pixels: the shader's.
@@ -104,6 +106,8 @@ const STEPS: [(usize, u32, u32); 8] = [
 ];
 /// The quick passes before them are drawn in so many parts each: whole, they are some 13 ms on a GPU at its low clock.
 const OPENING: usize = 8;
+/// The turns in which the carriage goes from one side to the other, some half a second of them.
+const ACROSS: usize = 160;
 /// The steps that find the marks.
 const MARKING: usize = STEPS.len() - 1;
 
@@ -200,54 +204,31 @@ pub fn draft_wants() -> DraftWants {
     wants
 }
 
-/// The most a strip may weigh (`draft_weigh`'s weight): less at once after one that took too long, more by and by after
-/// short ones. The clock of a GPU changes under it, so it is steered by the last strips and is no constant. A weight is worth
-/// five times more GPU in one part of a page than in another, so the dearest part of this drawing and of the one before
-/// bounds it as well, and in the first drawing the strips are small.
+/// The most a strip may weigh (`draft_weigh`'s weight): an even part of the drawing, and less after one that took too long,
+/// as on a GPU at its low clock. A cheap strip says nothing of the next: a weight is worth five times more GPU in one part of
+/// a page than in another, and a small strip is mostly what any strip costs. So it is never more than the even part.
 #[derive(Debug, Default)]
 pub(super) struct Pace {
-    most: Option<f32>,
-    /// The most ms that a unit of weight took in this drawing.
-    dearest: f32,
-    /// The same of the drawing before.
-    before: Option<f32>,
+    /// The part of the even one, from 1 down; 0 before the first strip.
+    part: f32,
 }
 
 impl Pace {
     /// The most a strip of a picture that weighs `whole` may.
     pub(super) fn strip(&mut self, whole: u32) -> u32 {
-        let small = whole as f32 / 200.0;
-        let most = self.most.get_or_insert(small);
-        if self.before.is_none() {
-            *most = most.min(small);
+        if self.part == 0.0 {
+            self.part = 1.0;
         }
-        *most as u32
+        ((whole as f32 / STRIPS) * self.part).max(1.0) as u32
     }
 
-    pub(super) fn took(&mut self, ms: f32, weight: u32) {
-        let (Some(most), true) = (&mut self.most, weight > 0) else {
-            return;
-        };
+    pub(super) fn took(&mut self, ms: f32) {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let weight = weight as f32;
-        self.dearest = self.dearest.max(ms / weight);
-        let dearest = self.dearest.max(self.before.unwrap_or(0.0));
-        let aim = weight * STRIP_MS / ms;
-        if ms > STRIP_MS {
-            // Not below a third at once: one slow strip may be another app's work on the GPU.
-            *most = most.min(aim.max(*most / 3.0));
-        } else if weight > *most * 0.6 {
-            // A strip that ended with its picture says nothing of a full one.
-            *most = most.max(aim.min(*most * 1.5));
-        }
-        *most = most.min(1.5 * STRIP_MS / dearest).max(1.0);
-    }
-
-    /// A drawing is through.
-    pub(super) fn through(&mut self) {
-        self.before = Some(std::mem::take(&mut self.dearest));
+        // Not below a half at once: one slow strip may be another app's work on the GPU.
+        let aim = (STRIP_MS / ms).clamp(0.5, 1.25);
+        self.part = (self.part * aim).clamp(LEAST, 1.0);
     }
 }
 
@@ -438,6 +419,9 @@ impl Desks {
             }
         }
         let rows = desk.next.as_ref().map(|plate| plate.shown(size.1));
+        let rides = uniforms.crt[3].fract() > 0.0;
+        let carriage = desk.next.as_ref().filter(|_| rides);
+        let carriage = carriage.map_or(0, |plate| plate.carriage(size.0));
         let old = desk.done.as_ref().map(|plate| plate.ink.clone());
         let washed = u32::from(old.is_none());
         let held = desk.next.as_ref().map(|plate| &plate.luma);
@@ -449,7 +433,7 @@ impl Desks {
                 .as_ref()
                 .map_or_else(|| below.clone(), |plate| plate.ink.clone()),
             below,
-            rows: [rows.unwrap_or(0) as u32, washed],
+            rows: [rows.unwrap_or(0) as u32, washed, carriage, 0],
         })
     }
 }
@@ -459,7 +443,7 @@ impl Desks {
 enum Pen {
     /// All at once, when it is done.
     Unseen,
-    /// From the top, with a line where it is, as wide as the value says.
+    /// From the top, with a line where it is, as wide as the value says; with a carriage on the line if it is a half more.
     Line,
     /// Not at all: the wash.
     Up,
@@ -477,11 +461,11 @@ fn pen_of(uniforms: &Uniforms) -> Pen {
 }
 
 /// What a frame shows: from the top `rows[0]` rows of pixels of the ink `above`, the pen's line, and then `below`, which is
-/// ink too, or a picture's luma for the wash if `rows[1]` is not 0.
+/// ink too, or a picture's luma for the wash if `rows[1]` is not 0. `rows[2]` is where the carriage is on the line, or 0.
 pub(super) struct Frame {
     pub(super) above: Map,
     pub(super) below: Map,
-    pub(super) rows: [u32; 2],
+    pub(super) rows: [u32; 4],
 }
 
 impl Desk {
@@ -608,6 +592,14 @@ impl Plate {
         })
     }
 
+    /// Where the carriage is: it goes from side to side with the work done.
+    fn carriage(&self, width: usize) -> u32 {
+        let Some(work) = &self.work else { return 0 };
+        let at = (work.done % (2 * ACROSS)) as f32 / ACROSS as f32;
+        let edge = width.min(32) as f32 / 2.0;
+        (edge + (1.0 - (at - 1.0).abs()) * (width as f32 - 2.0 * edge)) as u32
+    }
+
     /// The rows of pixels a frame of `height` may show, those of strips sent before it.
     fn shown(&self, height: usize) -> usize {
         match &self.work {
@@ -678,14 +670,13 @@ impl Plate {
         )?;
         let timed = pace.clone();
         when_done(&commands, move |ran| {
-            lock(&timed).took(((ran.end - ran.start) * 1000.0) as f32, weight);
+            lock(&timed).took(((ran.end - ran.start) * 1000.0) as f32);
             note_run(ran, weight);
         });
         commands.commit();
         if work.done == STEPS.len() * rows.len() {
             // The command buffers keep what they still read.
             self.work = None;
-            lock(pace).through();
         }
         Ok(())
     }
@@ -753,10 +744,9 @@ impl Work {
         let now = Instant::now();
         let mut most = lock(pace).strip(whole);
         if matches!(pen_of(rule), Pen::Line) {
-            // (a frame that came late moves the pen no further than one of a 60th: it goes, it does not jump)
-            let since = (now - self.last).min(Duration::from_secs(1) / 60);
-            let part = since.as_secs_f32() / PLOT.as_secs_f32();
-            most = most.min((whole as f32 * part) as u32);
+            // The pen goes as fast at 120 frames a second as at 60.
+            let since = (now - self.last).as_secs_f32() * 60.0;
+            most = (most as f32 * since.clamp(0.4, 1.0)) as u32;
         }
         self.last = now;
         let most = strip_weight(most);

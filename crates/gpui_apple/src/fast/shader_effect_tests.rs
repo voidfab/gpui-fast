@@ -781,34 +781,89 @@ fn draft_without_a_line_comes_whole() -> Result<()> {
 }
 
 /// A pen that comes from an empty part of a page to a full one, where a unit of weight takes five times the GPU (as on the
-/// magic page: 0.4 and 2 ms a million): no strip takes over 5 ms, in the first drawing as in those after it, whatever part of
-/// the page is empty.
+/// magic page: 0.4 and 2 ms a million): no strip takes over 5 ms and no drawing over 200 strips, in the first drawing as in
+/// those after it, whatever part of the page is empty.
 #[test]
 fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
-    let whole = 400_000_000u32;
+    // what the lit page weighs
+    let whole = 305_000_000u32;
     for empty in [0.05, 0.3, 0.6, 0.9] {
         let mut pace = super::draft::Pace::default();
         for sheet in 0..4 {
             let (mut done, mut strips) = (0u32, 0);
             while done < whole {
-                // the pen's own speed at 60 frames a second
-                let weight = pace.strip(whole).min(whole / 78).min(whole - done);
+                let weight = pace.strip(whole).min(whole - done);
                 let full = f64::from(done) >= f64::from(whole) * empty;
                 let ms = weight as f32 * if full { 2e-6 } else { 0.4e-6 };
                 assert!(
                     ms <= 5.0,
                     "{empty} empty, drawing {sheet}: a strip of {ms} ms"
                 );
-                pace.took(ms, weight);
+                pace.took(ms);
                 (done, strips) = (done + weight, strips + 1);
             }
             assert!(
-                strips < 600,
+                strips <= 200,
                 "{empty} empty, drawing {sheet}: {strips} strips"
             );
-            pace.through();
         }
     }
+}
+
+/// The carriage on the pen's line: only in a small box about the line is a frame another than one with a line alone, the line
+/// itself goes on through it, it goes from one side to the other, and the finished drawing has none.
+#[test]
+fn draft_has_a_carriage_on_the_line_and_nowhere_else() -> Result<()> {
+    let picture = &pictures()?[0];
+    let (width, height) = picture.size;
+    STRIP.set(Some(2_000_000));
+    let renderer = MetalRenderer::new_headless(Default::default())?;
+    let mut look = draft(picture.size, DRAWN[0].1, PEN);
+    look.values[SLOTS * 4 - 1] = (PEN as f32 + 0.5) / 8.0;
+    let (mut least, mut most, mut rode) = (width, 0, 0);
+    for at in 0..3_000 {
+        let mut page = picture.page.clone();
+        let (drawn, _) = frame(&renderer, picture.size, &mut page, &look)?;
+        let shown = |y: usize| &drawn[y * width * 4..][..width * 4];
+        let ink = |y: usize| shown(y).chunks_exact(4).all(|p| p[0] == 0);
+        if let Some(line) = (16..height)
+            .step_by(16)
+            .find(|y| ink(*y) && ink(y + PEN - 1))
+        {
+            let (mut left, mut right) = (width, 0);
+            for y in 0..height {
+                let under = if y < line {
+                    &picture.drawing
+                } else {
+                    &picture.wash
+                };
+                let under = &under[y * width * 4..][..width * 4];
+                let off = shown(y).iter().zip(under).map(|(a, b)| a.abs_diff(*b) > 1);
+                for x in off.enumerate().filter(|(_, off)| *off).map(|(x, _)| x / 4) {
+                    let on_the_line = (line..line + PEN).contains(&y);
+                    let near = y + 9 >= line && y < line + PEN + 9;
+                    assert!(on_the_line || near, "frame {at}: {x}, {y}, line {line}");
+                    if !on_the_line {
+                        (left, right) = (left.min(x), right.max(x));
+                    }
+                }
+            }
+            assert!(
+                left < right && right - left < 32,
+                "frame {at}: {left} to {right}"
+            );
+            (least, most, rode) = (least.min(left), most.max(right), rode + 1);
+        }
+        if wants(&renderer) == DraftWants::Nothing {
+            assert!(drawn == picture.drawing, "the finished drawing has none");
+            assert!(
+                rode > 5 && most - least > width / 2,
+                "{rode}: {least} to {most}"
+            );
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no end")
 }
 
 /// Runs a frame and waits for the rest of a 120th of a second.
