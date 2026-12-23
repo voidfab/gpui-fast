@@ -2,7 +2,7 @@
 //! (vulpine HFX29): the card and the ink are pictures made by vulpine-gpui-looks' `draft::draw`, which this fork does not
 //! depend on. The ASCII and CRT looks are held to the pictures they drew before the draft look came.
 
-use super::{Effect, MAGIC, SLOTS};
+use super::{DraftWants, Effect, MAGIC, SLOTS};
 use crate::fast::rounded_clip::default_mask;
 use crate::metal_renderer::{MetalRenderer, new_command_encoder_for_texture};
 use anyhow::{Context as _, Result};
@@ -19,7 +19,13 @@ use objc2_metal::{
     MTLPixelFormat, MTLRegion, MTLResource as _, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
-use std::{cell::Cell, ptr::NonNull};
+use std::{
+    cell::Cell,
+    ops::Range,
+    ptr::NonNull,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const CARD: &[u8] = include_bytes!("shader_effect_draft_card.png");
 const INK: &[u8] = include_bytes!("shader_effect_draft_ink.png");
@@ -93,20 +99,20 @@ fn shade(renderer: &MetalRenderer, card: &[[u8; 3]], effect: &Effect) -> Result<
             bytes.extend([b, g, r, 255]);
         }
     }
-    let drawn = frame(renderer, (WIDTH, HEIGHT), &mut bytes, effect)?.0;
+    let drawn = settled(renderer, (WIDTH, HEIGHT), &mut bytes, effect)?;
     Ok(drawn
         .chunks_exact(4)
         .map(|p| [p[2], p[1], p[0], p[3]])
         .collect())
 }
 
-/// One frame of `effect` on a target of these BGRA bytes, alone on the GPU: what it drew, and its GPU time in ms.
+/// One frame of `effect` on a target of these BGRA bytes, alone on the GPU: what it drew, and when it ran on the GPU, in seconds.
 fn frame(
     renderer: &MetalRenderer,
     (width, height): (usize, usize),
     bytes: &mut [u8],
     effect: &Effect,
-) -> Result<(Vec<u8>, f64)> {
+) -> Result<(Vec<u8>, Range<f64>)> {
     let viewport = size(DevicePixels(width as i32), DevicePixels(height as i32));
     autoreleasepool(|_| {
         let target = texture(renderer, width, height, bytes)?;
@@ -125,6 +131,7 @@ fn frame(
         )?;
         encoder.endEncoding();
         commands.commit();
+        renderer.drafts.borrow_mut().end_frame();
         commands.waitUntilCompleted();
         // SAFETY: plain CFTimeInterval reads of a command buffer that has completed.
         let (start, end): (f64, f64) = unsafe {
@@ -143,8 +150,34 @@ fn frame(
                 0,
             );
         }
-        Ok((drawn, (end - start) * 1000.0))
+        Ok((drawn, start..end))
     })
+}
+
+/// Frames until the look wants no more: the last. (The other looks want none after their first.)
+fn settled(
+    renderer: &MetalRenderer,
+    size: (usize, usize),
+    bytes: &mut [u8],
+    effect: &Effect,
+) -> Result<Vec<u8>> {
+    for _ in 0..400 {
+        let (drawn, _) = frame(renderer, size, bytes, effect)?;
+        if wants(renderer) == DraftWants::Nothing {
+            return Ok(drawn);
+        }
+    }
+    anyhow::bail!("the look still wants frames after 400")
+}
+
+/// What the look wants once the GPU's answer is in.
+fn wants(renderer: &MetalRenderer) -> DraftWants {
+    loop {
+        match renderer.drafts.borrow().wants() {
+            DraftWants::Answer => std::thread::sleep(Duration::from_millis(1)),
+            wants => return wants,
+        }
+    }
 }
 
 fn whole(width: usize, height: usize) -> MTLRegion {
@@ -224,9 +257,18 @@ const DRAWN: [(bool, Rule); 3] = [
     (false, [96., 1., 6., 8., 3., 18., 0.]),
 ];
 
-/// Every pixel's ink is the CPU rule's; only the last mix of ink into paper may round one level apart.
+/// The card under every rule and both ways of the colors, drawn a row of tiles a frame and in one go.
 #[test]
 fn draft_draws_the_cpu_rules_ink() -> Result<()> {
+    for strip in [1, u32::MAX] {
+        STRIP.set(Some(strip));
+        hold_card()?;
+    }
+    Ok(())
+}
+
+/// Every pixel's ink is the CPU rule's; only the last mix of ink into paper may round one level apart.
+fn hold_card() -> Result<()> {
     let renderer = MetalRenderer::new_headless(Default::default())?;
     let card = card()?;
     let negative: Vec<[u8; 3]> = card.iter().map(|c| c.map(|v| 255 - v)).collect();
@@ -352,10 +394,23 @@ thread_local! {
     static BROKEN: Cell<bool> = const { Cell::new(false) };
     /// Bytes of the maps the draft look made on this thread.
     static MAP_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// A strip's weight on this thread, in place of what the pace allows.
+    static STRIP: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub(super) fn draft_is_broken() -> bool {
     BROKEN.get()
+}
+
+pub(super) fn strip_weight(most: u32) -> u32 {
+    STRIP.get().unwrap_or(most)
+}
+
+/// When the GPU ran the redraws' own command buffers, and their weight (the cost test runs alone).
+static STRIPS: Mutex<Vec<(Range<f64>, u32)>> = Mutex::new(Vec::new());
+
+pub(super) fn note_run(ran: Range<f64>, weight: u32) {
+    STRIPS.lock().unwrap().push((ran, weight));
 }
 
 pub(super) fn count_map(map: &ProtocolObject<dyn MTLTexture>) {
@@ -400,7 +455,15 @@ fn hold_page(
         bounds: place,
         clip: place,
     };
-    let (drawn, _) = frame(&renderer, (width, height), &mut bgra(page), &effect)?;
+    let mut drawn = Vec::new();
+    // a row of tiles a frame, then as many as the pace allows
+    for strip in [Some(1), None] {
+        STRIP.set(strip);
+        renderer.drafts.take();
+        let last = settled(&renderer, (width, height), &mut bgra(page), &effect)?;
+        assert!(drawn.is_empty() || drawn == last, "{name}: the strips show");
+        drawn = last;
+    }
     let wrong: Vec<_> = drawn
         .chunks_exact(4)
         .zip(ink.pixels())
@@ -448,21 +511,194 @@ fn draft_draws_the_cpu_rules_ink_of_whole_pages() -> Result<()> {
     Ok(())
 }
 
-/// GPU ms a frame of the draft and the CRT look on whole pictures of a page, turn about, each frame on the picture itself
-/// and ended before the next is sent: `VULPINE_DRAFT_COST` names PNGs, a light page's with "plain" in its name, and
-/// `VULPINE_DRAFT_FRAMES` how many frames of each (10). It fails, and stops, on a first frame over 50 ms or after 15 s.
+const PAGE: &[u8] = include_bytes!("shader_effect_draft_page.png");
+
+fn draft(size: (usize, usize)) -> Effect {
+    let place = bounds(0, 0, size.0, size.1);
+    Effect {
+        values: draft_values(DRAWN[0].1, [1.0; 3], [0.0; 3], 1.0),
+        bounds: place,
+        clip: place,
+    }
+}
+
+/// The page, the page with a button pressed (a part of it turned to its negative), and another page (it upside down).
+fn pictures() -> Result<[(image::RgbImage, Vec<u8>); 3]> {
+    let page = image::load_from_memory(PAGE)?.into_rgb8();
+    let mut pressed = page.clone();
+    for y in 300..340 {
+        for x in 100..260 {
+            pressed.get_pixel_mut(x, y).0 = page.get_pixel(x, y).0.map(|v| 255 - v);
+        }
+    }
+    let other = image::imageops::rotate180(&page);
+    [page, pressed, other]
+        .into_iter()
+        .map(|picture| {
+            let size = (picture.width() as usize, picture.height() as usize);
+            let renderer = MetalRenderer::new_headless(Default::default())?;
+            let sheet = settled(&renderer, size, &mut bgra(&picture), &draft(size))?;
+            Ok((picture, sheet))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("three pictures"))
+}
+
+/// A press and a tab change at any moment of a redraw: every frame is one whole sheet, never a half and never one gone by,
+/// and the last is the last picture's.
+#[test]
+fn draft_never_shows_a_sheet_half_drawn() -> Result<()> {
+    let pictures = pictures()?;
+    let size = (800, 600);
+    STRIP.set(Some(1_000));
+    for change in 0..24 {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        settled(&renderer, size, &mut bgra(&pictures[0].0), &draft(size))?;
+        let mut newest = 0;
+        let mut frames = 0;
+        loop {
+            // the press, then the other page while the press is being drawn
+            let now = usize::from(frames > 0) + usize::from(frames > change);
+            let (drawn, _) = frame(&renderer, size, &mut bgra(&pictures[now].0), &draft(size))?;
+            let shown = pictures.iter().position(|(_, sheet)| *sheet == drawn);
+            let shown = shown.with_context(|| format!("change {change}, frame {frames}: torn"))?;
+            assert!(
+                newest <= shown && shown <= now,
+                "change {change}, frame {frames}: {shown}"
+            );
+            newest = shown;
+            frames += 1;
+            if frames > change + 1 && wants(&renderer) == DraftWants::Nothing {
+                break;
+            }
+            anyhow::ensure!(frames < 1000, "change {change}: no end");
+        }
+        assert_eq!(newest, 2, "change {change}");
+    }
+    Ok(())
+}
+
+/// A resize in the middle of a redraw: until the new size has a sheet its frames are the page itself.
+#[test]
+fn draft_never_shows_a_sheet_of_the_old_size() -> Result<()> {
+    let page = image::load_from_memory(PAGE)?.into_rgb8();
+    let small = image::imageops::crop_imm(&page, 40, 30, 640, 480).to_image();
+    let (old, new) = ((800, 600), (640, 480));
+    let sheet = {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        settled(&renderer, new, &mut bgra(&small), &draft(new))?
+    };
+    STRIP.set(Some(1_000));
+    for change in 0..12 {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        for _ in 0..change {
+            frame(&renderer, old, &mut bgra(&page), &draft(old))?;
+        }
+        let mut finished = false;
+        for at in 0.. {
+            let (drawn, _) = frame(&renderer, new, &mut bgra(&small), &draft(new))?;
+            finished |= drawn == sheet;
+            let plain = drawn == bgra(&small);
+            assert!(
+                if finished { drawn == sheet } else { plain },
+                "change {change}, frame {at}"
+            );
+            if wants(&renderer) == DraftWants::Nothing {
+                break;
+            }
+            anyhow::ensure!(at < 1000, "change {change}: no end");
+        }
+        assert!(finished, "change {change}");
+    }
+    Ok(())
+}
+
+/// A page at rest: its sheet is there within a quarter second, at 120 frames a second and with a change in the middle of a
+/// redraw, and then nothing is wanted, however long one waits. `VULPINE_DRAFT_COST` names whole pages for it.
+#[test]
+#[ignore = "timed on Metal: run by name with VULPINE_DRAFT_COST=a.png:b.png"]
+fn draft_comes_to_rest() -> Result<()> {
+    let names = std::env::var("VULPINE_DRAFT_COST").context("VULPINE_DRAFT_COST names pictures")?;
+    for name in names.split(':') {
+        let page = image::open(name)?.into_rgb8();
+        let size = (page.width() as usize, page.height() as usize);
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let (mut before, mut after) = (bgra(&page), bgra(&page));
+        for at in (0..before.len()).step_by(4 * 97) {
+            after[at] ^= 0xff;
+        }
+        let mut look = draft(size);
+        look.values = draft_values(
+            DRAWN[usize::from(name.contains("plain"))].1,
+            [1.0; 3],
+            [0.0; 3],
+            1.0,
+        );
+        settled(&renderer, size, &mut after, &look)?;
+        settled(&renderer, size, &mut before, &look)?;
+        let mut longest = Duration::ZERO;
+        for change in 0..6 {
+            // a redraw is on its way when the last change comes
+            let mut stir = after.clone();
+            stir.rotate_left(4 * 40);
+            for _ in 0..3 + 2 * change {
+                paced(|| frame(&renderer, size, &mut stir, &look))?;
+            }
+            let rested = Instant::now();
+            let mut frames = 0;
+            loop {
+                match renderer.drafts.borrow().wants() {
+                    DraftWants::Nothing if frames > 0 => break,
+                    DraftWants::Answer => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    _ => {}
+                }
+                paced(|| frame(&renderer, size, &mut before, &look))?;
+                frames += 1;
+                anyhow::ensure!(rested.elapsed().as_secs() < 3, "no rest");
+            }
+            let took = rested.elapsed();
+            println!(
+                "rest {name}: change {change}, {frames} frames, {} ms",
+                took.as_millis()
+            );
+            longest = longest.max(took);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(renderer.drafts.borrow().wants(), DraftWants::Nothing);
+        }
+        assert!(longest <= Duration::from_millis(250), "{longest:?}");
+    }
+    Ok(())
+}
+
+/// Runs a frame and waits for the rest of a 120th of a second.
+fn paced<T>(run: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let done = run();
+    std::thread::sleep(Duration::from_micros(8_333).saturating_sub(began.elapsed()));
+    done
+}
+
+/// GPU ms a frame of the draft and the CRT look on whole pictures of a page that changes with every frame, turn about at 120
+/// frames a second, each frame ended before the next is sent. The draft's counts its strip and the frame itself.
+/// `VULPINE_DRAFT_COST` names PNGs, a light page's with "plain" in its name, and `VULPINE_DRAFT_FRAMES` how many frames of
+/// each (60). It stops on a frame over 50 ms or after 15 s, and holds the look to its budget: 4 ms at p95 and 8 at most.
 #[test]
 #[ignore = "timed on Metal: run by name with VULPINE_DRAFT_COST=a.png:b.png"]
 fn draft_costs_beside_crt() -> Result<()> {
     let names = std::env::var("VULPINE_DRAFT_COST").context("VULPINE_DRAFT_COST names pictures")?;
-    let frames = std::env::var("VULPINE_DRAFT_FRAMES").map_or(Ok(10), |n| n.parse::<usize>())?;
-    let started = std::time::Instant::now();
-    let renderer = MetalRenderer::new_headless(Default::default())?;
+    let frames = std::env::var("VULPINE_DRAFT_FRAMES").map_or(Ok(60), |n| n.parse::<usize>())?;
+    let started = Instant::now();
+    let mut over = Vec::new();
     for name in names.split(':') {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
         let page = image::open(name)?.into_rgb8();
-        let (width, height) = (page.width() as usize, page.height() as usize);
+        let size = (page.width() as usize, page.height() as usize);
         let mut bytes = bgra(&page);
-        let place = bounds(0, 0, width, height);
+        let place = bounds(0, 0, size.0, size.1);
         let rule = DRAWN[usize::from(name.contains("plain"))].1;
         let looks = [CRT, draft_values(rule, PAPER, DARK_INK, 1.0)].map(|values| Effect {
             values,
@@ -470,36 +706,101 @@ fn draft_costs_beside_crt() -> Result<()> {
             clip: place,
         });
         let mut times = [Vec::new(), Vec::new()];
-        // The first frame of each counts for nothing but the 50 ms: it wakes the GPU.
-        for turn in 0..2 * (frames + 1) {
+        let mut log = Vec::new();
+        MAP_BYTES.set(0);
+        for turn in 0..2 * frames {
             let which = usize::from(matches!(turn % 4, 1 | 2));
-            MAP_BYTES.set(0);
-            let (_, ms) = frame(&renderer, (width, height), &mut bytes, &looks[which])?;
-            if turn < 2 {
-                println!(
-                    "first frame, look {which}: {ms:.2} ms, maps {} bytes",
-                    MAP_BYTES.get()
-                );
-                anyhow::ensure!(ms <= 50.0, "a frame of {ms:.1} ms: stopped");
-            } else {
-                times[which].push(ms);
+            // the page moves on: eight pixels a frame to the left
+            bytes.rotate_left(4 * 8);
+            STRIPS.lock().unwrap().clear();
+            let (_, own) = paced(|| frame(&renderer, size, &mut bytes, &looks[which]))?;
+            let strips = std::mem::take(&mut *STRIPS.lock().unwrap());
+            let mut ms = (own.end - own.start) * 1000.0;
+            for (ran, weight) in strips {
+                // Metal runs buffers beside each other: what they share is counted once.
+                let shared = (ran.end.min(own.end) - ran.start.max(own.start)).max(0.0);
+                ms += (ran.end - ran.start - shared) * 1000.0;
+                log.push(((ran.end - ran.start) * 1000.0, weight));
             }
+            times[which].push(ms);
+            anyhow::ensure!(ms <= 50.0, "a frame of {ms:.1} ms: stopped");
             anyhow::ensure!(started.elapsed().as_secs() < 15, "stopped after 15 s");
         }
         let mut load = [0f64; 3];
         // SAFETY: `load` has room for the three averages asked for.
         unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+        let first = &times[1][..12.min(times[1].len())];
+        println!(
+            "the draft's first frames, ms: {first:.2?}; {} bytes of maps in all",
+            MAP_BYTES.get()
+        );
+        println!("strips, ms and weight: {log:.2?}");
         for (look, times) in ["CRT", "draft"].iter().zip(&mut times) {
             times.sort_by(f64::total_cmp);
             let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
             println!(
-                "effect cost {width} x {height} {look}: n={} gpu {:.2} / {:.2} ms (median / p95), load {:.1}, {name}",
+                "effect cost {} x {} {look}: n={} gpu {:.2} / {:.2} / {:.2} ms (median / p95 / most), load {:.1}, {name}",
+                size.0,
+                size.1,
                 times.len(),
                 at(0.5),
                 at(0.95),
+                at(1.0),
                 load[0]
             );
+            if *look == "draft" && (at(0.95) > 4.0 || at(1.0) > 8.0) {
+                over.push(format!("{name}: {:.2} / {:.2}", at(0.95), at(1.0)));
+            }
         }
+    }
+    assert!(over.is_empty(), "p95 / most over 4 / 8 ms: {over:?}");
+    Ok(())
+}
+
+/// PROBE, not to be committed: each row's best time over seven redraws.
+#[test]
+#[ignore = "probe"]
+fn draft_probe_rows() -> Result<()> {
+    let names = std::env::var("VULPINE_DRAFT_COST").context("VULPINE_DRAFT_COST names pictures")?;
+    for name in names.split(':') {
+        STRIP.set(Some(1));
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let page = image::open(name)?.into_rgb8();
+        let size = (page.width() as usize, page.height() as usize);
+        let mut bytes = bgra(&page);
+        let place = bounds(0, 0, size.0, size.1);
+        let rule = DRAWN[usize::from(name.contains("plain"))].1;
+        let effect = Effect {
+            values: draft_values(rule, PAPER, DARK_INK, 1.0),
+            bounds: place,
+            clip: place,
+        };
+        let mut best: Vec<(f32, f32, u32)> = Vec::new();
+        for _ in 0..7 {
+            bytes[0] ^= 0xff;
+            STRIPS.lock().unwrap().clear();
+            settled(&renderer, size, &mut bytes, &effect)?;
+            let rows = std::mem::take(&mut *STRIPS.lock().unwrap());
+            let rows: Vec<_> = rows
+                .into_iter()
+                .skip(1)
+                .map(|(r, w)| ((r.end - r.start) as f32 * 1000.0, w))
+                .collect();
+            // the first redraw tells what the picture weighs: from then on a strip is a step
+            if STRIP.get() == Some(1) {
+                STRIP.set(Some(rows[..size.1.div_ceil(16)].iter().map(|r| r.1).sum()));
+                continue;
+            }
+            if best.is_empty() {
+                best = rows.iter().map(|r| (r.0, r.0, r.1)).collect();
+            }
+            for (b, r) in best.iter_mut().zip(&rows) {
+                b.0 = b.0.min(r.0);
+                b.1 = b.1.max(r.0);
+            }
+        }
+        println!("rows best, worst, weight: {best:.2?}");
+        println!("sum of best {:.2}", best.iter().map(|b| b.0).sum::<f32>());
     }
     Ok(())
 }
