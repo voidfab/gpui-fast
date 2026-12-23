@@ -772,7 +772,9 @@ impl MetalRenderer {
         crate::fast::backdrop::finish_frame(self, &command_buffer, &frame)?;
         crate::gpu_painter::time_frame(&command_buffer);
         #[cfg(feature = "vulpine-effect")]
-        self.drafts.get_mut().end_frame();
+        self.drafts
+            .get_mut()
+            .end_frame(&self.device, &self.command_queue, &command_buffer);
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));

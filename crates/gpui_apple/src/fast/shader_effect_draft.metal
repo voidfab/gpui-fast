@@ -14,7 +14,7 @@
 //   draft_mark, draft_ask, draft_shape, draft_settle
 //                  what each pixel is part of, the costly questions last and only where the tiles leave them open
 //   draft_ink      the ink
-//   vulpine_draft_show   the finished ink, on the frame
+//   vulpine_draft_show   the ink as far as the pen is, on the frame, and below it the ink before or the wash
 // shader_effect_draft.rs spreads all but the last over several frames; draft_weigh tells it which rows will cost.
 
 constant int TILE = 16;
@@ -62,13 +62,16 @@ vertex EffectVertex draft_pass_vertex(uint id [[vertex_id]]) {
   return EffectVertex{float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0)};
 }
 
-// The picture's luma, and whether it is another than the one the shown ink was drawn from.
+// The picture's luma, and whether it is another than the one the finished ink was drawn from.
 fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]], Map shown [[texture(1)]],
                           constant uint &compare [[buffer(1)]], device atomic_uint &changed [[buffer(2)]]) {
   uint2 p = uint2(in.position.xy);
   int3 v = int3(round(clamp(copy.read(p, 0).rgb, 0.0f, 1.0f) * 255.0f));
   int luma = (54 * v.r + 183 * v.g + 19 * v.b) >> 8;
-  if (compare != 0 && whole(shown.read(p, 0).r) != luma) atomic_store_explicit(&changed, 1, memory_order_relaxed);
+  // Asked before it is written: a page that moved differs in millions of places, and as many writes of one word cost 10 ms.
+  if (compare != 0 && whole(shown.read(p, 0).r) != luma && atomic_load_explicit(&changed, memory_order_relaxed) == 0) {
+    atomic_store_explicit(&changed, 1, memory_order_relaxed);
+  }
   return float(luma) / 255.0f;
 }
 
@@ -549,9 +552,18 @@ fragment float draft_weigh(EffectVertex in [[stage_in]], constant VulpineEffect 
   return 0.0f;
 }
 
-// The finished ink over the group, which shows through by what the mix leaves.
+// The page while its drawing is not there: how light it is against its ground, as ink on the paper. The curve lifts the
+// middle, so that a dim word stays a word.
+static float wash(float luma, bool dark_page) {
+  float off = dark_page ? 1.0f - luma : luma;
+  return 1.0f - off * off;
+}
+
+// The rows of the drawing over the group that the pen has done, its line, and what it has not come to: the drawing before, or
+// the wash. The group shows through by what the mix leaves.
 fragment float4 vulpine_draft_show(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
-                                   Map ink [[texture(0)]], constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
+                                   constant uint2 &rows [[buffer(1)]], Map above [[texture(0)]], Map below [[texture(1)]],
+                                   constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
                                    constant uint &fast_clip_enabled [[buffer(29)]]) {
   float2 frag = in.position.xy;
   float amount = clamp(e.look.y, 0.0, 1.0);
@@ -559,6 +571,15 @@ fragment float4 vulpine_draft_show(EffectVertex in [[stage_in]], constant Vulpin
   for (uint index = 0; index < fast_clip_enabled; ++index) {
     coverage = min(coverage, clip_coverage(frag, fast_clip_shapes[index]));
   }
-  float drawn = ink.read(uint2(frag - e.region.xy), 0).r;
+  uint2 p = uint2(frag - e.region.xy);
+  float drawn;
+  if (p.y < rows.x) {
+    drawn = above.read(p, 0).r;
+  } else if (rows.x > 0 && p.y < rows.x + uint(e.crt.w)) {
+    drawn = 1.0;
+  } else {
+    drawn = below.read(p, 0).r;
+    if (rows.y != 0) drawn = wash(drawn, int(e.tone.y) == 1);
+  }
   return float4(mix(e.ground.rgb, e.crt.rgb, drawn), 1.0) * (amount * coverage);
 }

@@ -29,7 +29,8 @@
 //! * kind 1.0, the draft look (HFX29), reads the values after mix its own way:
 //!   threshold / 2040, shade / 255, line width / 2, the ground's tone / 2
 //!   (0 any, 1 dark, 2 light), reach / 12, hatch / 12, paper red, green,
-//!   blue, around / 24, ink red, green, blue, and one spare. The whole numbers
+//!   blue, around / 24, ink red, green, blue, and the pen / 8: its line's
+//!   device px, 0 for a drawing that appears whole, 8 for none while the page moves. The whole numbers
 //!   are vulpine-gpui-looks' `draft::InkRule`, in device pixels.
 //!
 //! A frame that cannot read its target (a framebuffer-only drawable), an empty
@@ -51,7 +52,7 @@ use objc2_metal::{
     MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use crate::metal_renderer::{MetalRenderer, new_command_encoder_for_texture};
+use crate::metal_renderer::{new_command_encoder_for_texture, MetalRenderer};
 
 /// The hue of a sentinel's border color: no color GPUI builds has it.
 pub(crate) const MAGIC: f32 = -4093.0;
@@ -63,7 +64,7 @@ const SOURCE: &str = include_str!("shader_effect.metal");
 #[path = "shader_effect_draft.rs"]
 mod draft;
 pub(crate) use draft::Desks;
-pub use draft::{DraftWants, draft_wants};
+pub use draft::{draft_wants, DraftWants};
 
 /// The kind the draft look has: its own passes and shader library, and its own reading of the values.
 const DRAFT: u32 = 4;
@@ -75,7 +76,11 @@ fn source_of(kind: u32) -> &'static str {
     if kind == DRAFT && tests::draft_is_broken() {
         return "this is no shader";
     }
-    if kind == DRAFT { draft::SOURCE } else { SOURCE }
+    if kind == DRAFT {
+        draft::SOURCE
+    } else {
+        SOURCE
+    }
 }
 
 /// The uniforms the shader reads (`VulpineEffect` in shader_effect.metal).
@@ -198,7 +203,7 @@ impl Effect {
                 whole(v[7], 12.0, 2.0),
             ];
             uniforms.ground = [v[8], v[9], v[10], whole(v[11], 24.0, 1.0)];
-            uniforms.crt = [v[12], v[13], v[14], 0.0];
+            uniforms.crt = [v[12], v[13], v[14], whole(v[15], 8.0, 0.0)];
         }
         uniforms
     }
@@ -253,44 +258,40 @@ impl Effect {
         Ok(encoder)
     }
 
-    /// The draft look's `apply`: a strip of its redraw goes ahead in a command buffer of its own, and this frame shows the
-    /// sheet finished last. Only a frame whose picture is looked at is copied.
+    /// The draft look's `apply`: as much of the page's drawing as there is, over the one before or the wash (see `draft`).
     fn apply_draft(
         &self,
         renderer: &MetalRenderer,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport: Size<DevicePixels>,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
-        mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+        encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
         rebind: impl Fn(&ProtocolObject<dyn MTLRenderCommandEncoder>),
         region: (usize, usize, usize, usize),
         pipeline: &Pipeline,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
         let uniforms = self.uniforms(region, viewport);
         let size = (region.2, region.3);
-        let device = &renderer.device;
-        let mut desks = renderer.drafts.borrow_mut();
-        let frame = desks.frame(device, &renderer.command_queue, size);
-        let Some(frame) = frame
-            .inspect_err(|error| warn_once(&error.to_string()))
-            .unwrap_or_default()
-        else {
-            return Ok(encoder);
+        encoder.endEncoding();
+        let copy = || {
+            let copy = new_copy(renderer, texture.pixelFormat(), region, 1)?;
+            copy_region(commands, texture, region, &copy, 1).then_some(copy)
         };
-        if frame.look
-            && let Some(copy) = new_copy(renderer, texture.pixelFormat(), region, 1)
-        {
-            encoder.endEncoding();
-            if copy_region(commands, texture, region, &copy, 1)
-                && let Err(error) = desks.look(device, commands, &copy, &uniforms, size)
-            {
-                warn_once(&error.to_string());
+        let frame = renderer
+            .drafts
+            .borrow_mut()
+            .frame(&renderer.device, commands, copy, &uniforms, size)
+            .inspect_err(|error| warn_once(&error.to_string()))
+            .ok();
+        let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
+        rebind(&encoder);
+        if let Some(frame) = &frame {
+            // SAFETY: the two words are copied by the call, and the encoder retains the texture.
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(&frame.below), 1);
+                encoder.setFragmentBytes_length_atIndex(NonNull::from(&frame.rows).cast(), 8, 1);
             }
-            encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
-            rebind(&encoder);
-        }
-        if let Some(ink) = &frame.ink {
-            draw_over(&encoder, pipeline, &uniforms, ink);
+            draw_over(&encoder, pipeline, &uniforms, &frame.above);
         }
         Ok(encoder)
     }

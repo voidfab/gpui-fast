@@ -1,19 +1,23 @@
-// vulpine (HFX29), not upstream: the draft look, drawn over several frames.
-//! The draft look costs some 20 ms of GPU a picture, so it is drawn as on twos: at most [`REDRAWS`] times a second, a few
-//! rows of tiles a frame, on a picture that is kept. The page shows the last finished sheet all the while and never a half
-//! of one; until the first is finished it shows as it is.
+// vulpine (HFX29, HFX29c), not upstream: the draft look, a page as its own line drawing, laid down like a pen plotter's.
+//! The drawing costs some 100 ms of GPU, so it is laid down over [`PLOT`] or longer, a few steps of a row of tiles a frame,
+//! from the top, with a line where the pen is. It is drawn from the picture as it was when the pen started, whatever moves
+//! since. When the pen is through and the picture is another by then, it starts at the top again on the new one, over the
+//! finished drawing: every row on screen is of one picture, and the pen is the border between the two.
 //!
-//! A frame of a group with the look does one of these, and shows the finished sheet's ink:
+//! While its host says that the page moves under the hand ([`Pen::Up`]) there is no drawing: the page wears a wash, its light
+//! and dark as the sheet's ink on the sheet's paper, one read a pixel. The first drawing after it starts [`REST`] later, over
+//! the wash.
 //!
-//! * no redraw runs: it takes the picture's luma and has the GPU compare it with the luma the shown ink was drawn from. The
-//!   answer comes after the frame. If the picture is another, that luma is what the next redraw draws;
-//! * a redraw runs: a strip of it, in a command buffer of its own, whose GPU time sizes the next one ([`Pace`]).
+//! A frame reads only ink that an earlier frame sent, and goes to the GPU before the strip it sends itself, so it never
+//! waits for a strip that is being drawn.
 //!
 //! Nothing here can ask for a frame, so the app does: [`draft_wants`] says whether a frame is wanted, whether that is not
-//! known yet (ask again in a moment, drawing nothing), or neither. A page at rest comes to neither.
+//! known yet (ask again in a moment, drawing nothing), or neither. A finished drawing of the picture as it is comes to
+//! neither. An app that does not ask shows the wash.
 //!
 //! The shaders are a library of their own, so if they do not build only this look is lost, and only a frame that asks for
-//! it pays for building them. A sheet at rest keeps its ink and its luma, a byte a pixel each.
+//! it pays for building them. A finished drawing keeps its ink and its luma, a byte
+//! a pixel each; while the next is drawn over it, that one's ink and luma and two bytes a pixel of marks are beside them.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -39,11 +43,13 @@ pub(super) const SOURCE: &str = concat!(
     include_str!("shader_effect_draft.metal")
 );
 
-/// Drawings a second, at most.
-const REDRAWS: u32 = 12;
+/// How long after the page last moved under the hand its first drawing begins.
+pub(super) const REST: Duration = Duration::from_millis(200);
+/// How long a drawing takes at least, so that the pen can be followed; a GPU that needs longer takes longer.
+const PLOT: Duration = Duration::from_millis(1300);
 /// The GPU time a strip aims at, in ms.
-const STRIP_MS: f32 = 2.4;
-/// Frames a sheet is kept that no group shows.
+const STRIP_MS: f32 = 2.0;
+/// Frames a drawing is kept that no group shows.
 const UNSEEN: u32 = 8;
 /// A tile's side, in pixels: the shader's.
 const TILE: usize = 16;
@@ -80,55 +86,88 @@ const SHAPE: usize = 7;
 const SETTLE: usize = 8;
 const INK: usize = 9;
 
-/// The costly passes in their order, each over the whole picture before the next: the pass, the first place it asks, and
-/// what a unit of a row's weight counts in it, as measured on two whole pages (2, 2, 11, 3 and 6 ms of GPU).
+/// The costly steps of a row of tiles in their order: the pass, the first place it asks, and what a unit of the row's weight
+/// counts in it, as measured on two whole pages, a row at a time (8, 24 to 30, 34, 17 and 14 ms of GPU for all rows). The
+/// last reads the marks of the row below it by a pixel, so that row's others come before it.
 const STEPS: [(usize, u32, u32); 8] = [
     (MARK, 0, 2),
-    (ASK, 0, 1),
-    (ASK, 4, 1),
-    (ASK, 8, 1),
-    (ASK, 12, 1),
-    (SHAPE, 0, 5),
-    (SETTLE, 0, 2),
+    (ASK, 0, 7),
+    (ASK, 4, 7),
+    (ASK, 8, 7),
+    (ASK, 12, 7),
+    (SHAPE, 0, 8),
+    (SETTLE, 0, 4),
     (INK, 0, 3),
 ];
+/// The quick passes before them are drawn in so many parts each: whole, they are some 13 ms on a GPU at its low clock.
+const OPENING: usize = 8;
+/// The steps that find the marks.
+const MARKING: usize = STEPS.len() - 1;
+
+/// The step and the row that come at `at` in a drawing of `rows` rows.
+fn turn(at: usize, rows: usize) -> (usize, usize) {
+    let Some(after) = at.checked_sub(MARKING) else {
+        return (at, 0);
+    };
+    let (row, step) = (after / STEPS.len(), after % STEPS.len());
+    if step == MARKING || row + 1 == rows {
+        (MARKING, row)
+    } else {
+        (step, row + 1)
+    }
+}
+
+/// The rows from the top whose ink is drawn after `done` turns.
+fn inked(done: usize, rows: usize) -> usize {
+    if done == STEPS.len() * rows {
+        rows
+    } else {
+        ((done + 1) / STEPS.len()).saturating_sub(1)
+    }
+}
 
 /// What the draft look wants of the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftWants {
-    /// The sheet shown is the picture's: no frame.
+    /// The drawing is done and the picture's: no frame.
     Nothing,
     /// Not known yet: ask again in a few milliseconds, without drawing.
     Answer,
-    /// A frame, to draw more of a sheet or to look at the picture again.
+    /// A frame, to draw more.
     Frame,
 }
 
-/// What is known of one sheet, by the frames and by the GPU's answers to them.
+/// What is known of one group's drawing, by the frames and by the GPU's answers to them.
 #[derive(Debug)]
 struct Told {
-    /// A redraw runs.
-    running: bool,
-    /// The GPU has not said yet whether the picture is another.
-    waiting: bool,
-    /// It is, and no redraw has taken it up.
-    changed: bool,
-    /// A picture was drawn that nothing was compared with.
-    unseen: bool,
-    /// The next redraw begins no earlier.
+    /// The pen is up, or no drawing can be made.
+    up: bool,
+    /// The first drawing begins no earlier.
     after: Instant,
+    /// A drawing is being made.
+    drawing: bool,
+    /// One is done, by its number.
+    done: Option<u64>,
+    /// Frames whose picture the GPU has not compared with it yet.
+    waiting: u32,
+    /// One of them was another.
+    changed: bool,
 }
 
 impl Told {
     fn wants(&self, now: Instant) -> DraftWants {
-        if self.running {
-            DraftWants::Frame
-        } else if self.waiting || (self.changed && now < self.after) {
-            DraftWants::Answer
-        } else if self.changed || self.unseen {
-            DraftWants::Frame
-        } else {
+        if self.up {
             DraftWants::Nothing
+        } else if self.drawing || self.changed {
+            DraftWants::Frame
+        } else if self.waiting > 0 {
+            DraftWants::Answer
+        } else if self.done.is_some() {
+            DraftWants::Nothing
+        } else if now < self.after {
+            DraftWants::Answer
+        } else {
+            DraftWants::Frame
         }
     }
 }
@@ -137,7 +176,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Every sheet of every window.
+/// Every group's drawing in every window.
 static TOLD: Mutex<Vec<Weak<Mutex<Told>>>> = Mutex::new(Vec::new());
 
 /// What the draft look wants of the app now, for all its groups in every window. Ask after a frame with the look in it.
@@ -164,9 +203,9 @@ pub fn draft_wants() -> DraftWants {
 struct Pace(Option<f32>);
 
 impl Pace {
-    /// The first strip ever of a picture that weighs `whole`: a small part of it.
+    /// The most a strip of a picture that weighs `whole` may; the first ever is a small part of it.
     fn strip(&mut self, whole: u32) -> u32 {
-        *self.0.get_or_insert(whole as f32 / 24.0) as u32
+        *self.0.get_or_insert(whole as f32 / 80.0) as u32
     }
 
     fn took(&mut self, ms: f32, weight: u32) {
@@ -187,28 +226,32 @@ impl Pace {
     }
 }
 
-/// The finished sheet: its ink, and the luma it was drawn from.
-struct Sheet {
-    ink: Map,
-    luma: Map,
-    rule: Rule,
-}
-
-/// A redraw: its picture, what the passes found of it, and how far it is.
-struct Redraw {
+/// A drawing: its picture, what the passes found of it, and how far it is.
+struct Plate {
+    number: u64,
     luma: Map,
     rule: Uniforms,
+    ink: Map,
+    /// Until the ink is whole.
+    work: Option<Work>,
+}
+
+/// What only the drawing of it needs.
+struct Work {
     tiles: Vec<Map>,
-    /// The weighing's own map and its answer, until it is sent.
-    weighed: Option<(Map, Buffer)>,
+    /// The weighing's own map and its answer.
+    weighed: (Map, Buffer),
     rings: Vec<Map>,
     small: Map,
     marks: Map,
-    ink: Map,
+    /// The parts of the quick passes that are sent, of twice [`OPENING`].
+    opened: usize,
     /// The weight of each row of tiles, once the GPU has said.
     rows: Arc<Mutex<Option<Vec<u32>>>>,
-    /// The rows done, those of every step of [`STEPS`] counted on.
+    /// The turns done ([`turn`]).
     done: usize,
+    /// When the strip before was sent.
+    last: Instant,
 }
 
 /// What of the uniforms the ink depends on.
@@ -220,32 +263,66 @@ fn rule_of(uniforms: &Uniforms) -> Rule {
     [threshold, shade, width, tone, reach, hatch, around]
 }
 
-/// One group's sheet and redraw.
+/// One group's drawings.
 struct Desk {
     size: (usize, usize),
     told: Arc<Mutex<Told>>,
-    shown: Option<Sheet>,
-    /// The luma of the picture last compared.
-    seen: Option<(Map, Uniforms)>,
-    redraw: Option<Redraw>,
+    /// The one done last.
+    done: Option<Plate>,
+    /// The one the pen is at.
+    next: Option<Plate>,
     /// Frames since a group had it.
     unseen: u32,
 }
 
-/// The renderer's sheets, one for each group with the look, told apart by size and then by order.
+/// The renderer's drawings, one for each group with the look, told apart by size and then by order.
 #[derive(Default)]
 pub(crate) struct Desks {
     desks: Vec<Desk>,
     pace: Arc<Mutex<Pace>>,
+    /// The drawings begun so far.
+    begun: u64,
 }
 
 impl Desks {
-    /// The end of a frame: the sheets that no group showed for a while go.
-    pub(crate) fn end_frame(&mut self) {
+    /// The end of a frame, all of it encoded into `commands` and not sent: the next strip of each drawing goes after it.
+    /// The drawings that no group showed for a while go.
+    pub(crate) fn end_frame(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) {
+        if self.desks.is_empty() {
+            return;
+        }
+        let mut ahead = false;
+        for desk in self.desks.iter_mut().filter(|desk| desk.unseen == 0) {
+            let Some(plate) = desk.next.as_mut().filter(|plate| plate.work.is_some()) else {
+                continue;
+            };
+            if !ahead {
+                // The GPU keeps the order of the queue, and this frame reads what the strip draws beside.
+                commands.enqueue();
+                ahead = true;
+            }
+            let drawn = pipelines(device)
+                .context("the draft look's pipelines")
+                .and_then(|pipelines| plate.strip(queue, &pipelines, desk.size, &self.pace));
+            if let Err(error) = drawn {
+                super::warn_once(&error.to_string());
+                desk.fail();
+            }
+        }
         self.desks.retain_mut(|desk| {
             desk.unseen += 1;
             desk.unseen <= UNSEEN
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn begun(&self) -> u64 {
+        self.begun
     }
 
     /// What this renderer's groups want (the tests' own renderers run beside each other).
@@ -262,111 +339,173 @@ impl Desks {
         })
     }
 
-    fn desk(&mut self, size: (usize, usize)) -> &mut Desk {
+    /// The place of the drawing of this frame's next group of `size`.
+    fn desk(&mut self, size: (usize, usize)) -> usize {
         let at = self
             .desks
             .iter()
             .position(|desk| desk.size == size && desk.unseen > 0);
         let at = at.unwrap_or_else(|| {
             let told = Arc::new(Mutex::new(Told {
-                running: false,
-                waiting: false,
+                up: false,
+                after: Instant::now() + REST,
+                drawing: false,
+                done: None,
+                waiting: 0,
                 changed: false,
-                unseen: true,
-                after: Instant::now(),
             }));
             lock(&TOLD).push(Arc::downgrade(&told));
             self.desks.push(Desk {
                 size,
                 told,
-                shown: None,
-                seen: None,
-                redraw: None,
+                done: None,
+                next: None,
                 unseen: 1,
             });
             self.desks.len() - 1
         });
         self.desks[at].unseen = 0;
-        &mut self.desks[at]
+        at
     }
 
-    /// One frame of a group of `size`: a strip of its redraw, encoded and sent ahead of the frame's own buffer, and what is
-    /// left for the frame itself ([`Frame`]).
+    /// One frame of a group of `size`, whose picture `copy` takes: what it shows. A pen that is through starts again if the
+    /// picture is another by now.
     pub(super) fn frame(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
-        size: (usize, usize),
-    ) -> Result<Option<Frame>> {
-        let Some(pipelines) = pipelines(device) else {
-            return Ok(None);
-        };
-        let pace = self.pace.clone();
-        let desk = self.desk(size);
-        let now = Instant::now();
-        if desk.redraw.is_none() {
-            let mut told = lock(&desk.told);
-            if !told.waiting && told.changed && now >= told.after {
-                let (luma, rule) = desk.seen.take().context("the picture that changed")?;
-                told.changed = false;
-                told.running = true;
-                told.after = now + Duration::from_secs(1) / REDRAWS;
-                drop(told);
-                let begun = Redraw::begin(device, queue, &pipelines, luma, rule, size);
-                desk.redraw = begun.inspect_err(|_| desk.stop()).ok();
-            }
-        } else if let Some(redraw) = &mut desk.redraw
-            && redraw.strip(queue, &pipelines, size, &pace)?
-        {
-            desk.finish();
-        }
-        let look = desk.redraw.is_none() && {
-            let mut told = lock(&desk.told);
-            // A picture that waits for its redraw is compared no further: the redraw's end looks again.
-            told.unseen = told.waiting || told.changed;
-            !told.unseen
-        };
-        Ok(Some(Frame {
-            ink: desk.shown.as_ref().map(|sheet| sheet.ink.clone()),
-            look,
-        }))
-    }
-
-    /// Takes the luma of `copy`, the picture of this frame, and has the GPU say whether it is another.
-    pub(super) fn look(
-        &mut self,
-        device: &ProtocolObject<dyn MTLDevice>,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
-        copy: &ProtocolObject<dyn MTLTexture>,
+        copy: impl FnOnce() -> Option<Map>,
         uniforms: &Uniforms,
         size: (usize, usize),
-    ) -> Result<()> {
+    ) -> Result<Frame> {
         let pipelines = pipelines(device).context("the draft look's pipelines")?;
-        // The one `frame` found, which it marked as seen this frame.
-        let desk = self
-            .desks
-            .iter_mut()
-            .rfind(|desk| desk.size == size && desk.unseen == 0)
-            .context("the group's sheet")?;
-        let luma = map(device, MTLPixelFormat::R8Unorm, size)?;
+        let at = self.desk(size);
+        let desk = &mut self.desks[at];
+        let begins = desk.follow(uniforms, Instant::now());
+        // Under a pen on its way over a finished drawing the picture shows nowhere.
+        let luma = if begins || desk.next.is_none() || desk.done.is_none() {
+            let luma = map(device, MTLPixelFormat::R8Unorm, size)?;
+            desk.take(device, commands, &pipelines, copy, uniforms, &luma)?;
+            Some(luma)
+        } else {
+            None
+        };
+        if begins && let Some(luma) = &luma {
+            self.begun += 1;
+            match Plate::begin(device, luma.clone(), *uniforms, size, self.begun) {
+                Ok(plate) => {
+                    desk.next = Some(plate);
+                    let mut told = lock(&desk.told);
+                    told.drawing = true;
+                    told.changed = false;
+                }
+                Err(error) => {
+                    super::warn_once(&error.to_string());
+                    desk.fail();
+                }
+            }
+        }
+        let rows = desk.next.as_ref().map(|plate| plate.shown(size.1));
+        let old = desk.done.as_ref().map(|plate| plate.ink.clone());
+        let washed = u32::from(old.is_none());
+        let below = old.or(luma).context("what shows under the pen")?;
+        Ok(Frame {
+            above: desk
+                .next
+                .as_ref()
+                .map_or_else(|| below.clone(), |plate| plate.ink.clone()),
+            below,
+            rows: [rows.unwrap_or(0) as u32, washed],
+        })
+    }
+}
+
+/// How a host wants the drawing to come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pen {
+    /// All at once, when it is done.
+    Unseen,
+    /// From the top, with a line where it is, as wide as the value says.
+    Line,
+    /// Not at all: the wash.
+    Up,
+}
+
+/// The value that says [`Pen::Up`], where lesser ones are the line's width.
+const UP: f32 = 8.0;
+
+fn pen_of(uniforms: &Uniforms) -> Pen {
+    match uniforms.crt[3] {
+        UP => Pen::Up,
+        width if width > 0.0 => Pen::Line,
+        _ => Pen::Unseen,
+    }
+}
+
+/// What a frame shows: from the top `rows[0]` rows of pixels of the ink `above`, the pen's line, and then `below`, which is
+/// ink too, or the picture's luma for the wash if `rows[1]` is not 0.
+pub(super) struct Frame {
+    pub(super) above: Map,
+    pub(super) below: Map,
+    pub(super) rows: [u32; 2],
+}
+
+impl Desk {
+    /// Takes note of what the frame's host wants and of a drawing that is through. Whether one begins.
+    fn follow(&mut self, uniforms: &Uniforms, now: Instant) -> bool {
+        let up = pen_of(uniforms) == Pen::Up;
+        let rule = rule_of(uniforms);
+        let other = |plate: &Option<Plate>| {
+            let rule_of_it = plate.as_ref().map(|plate| rule_of(&plate.rule));
+            rule_of_it.is_some_and(|of_it| of_it != rule)
+        };
+        let mut told = lock(&self.told);
+        if up || other(&self.next) || other(&self.done) {
+            (self.next, self.done) = (None, None);
+            told.after = now + REST;
+            (told.drawing, told.changed, told.done) = (false, false, None);
+        }
+        // (a drawing that cannot be made leaves the pen up for good)
+        told.up = up || told.up && told.after > now + REST;
+        if let Some(through) = self.next.take_if(|plate| plate.work.is_none()) {
+            // All of it shows from this frame on.
+            told.done = Some(through.number);
+            told.drawing = false;
+            self.done = Some(through);
+        }
+        !told.up
+            && self.next.is_none()
+            && if self.done.is_some() {
+                told.changed
+            } else {
+                now >= told.after
+            }
+    }
+
+    /// Takes the luma of the frame's picture, and has the GPU compare it with that of the drawing that is done.
+    fn take(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        pipelines: &[Pipeline],
+        copy: impl FnOnce() -> Option<Map>,
+        uniforms: &Uniforms,
+        luma: &Map,
+    ) -> Result<()> {
+        let copy = copy().context("a copy of the picture")?;
         let changed = shared(device, 4)?;
-        let same_rule = desk
-            .shown
-            .as_ref()
-            .filter(|sheet| sheet.rule == rule_of(uniforms));
-        let mut from = vec![copy];
-        from.extend(same_rule.map(|sheet| &*sheet.luma));
-        let compare = u32::from(same_rule.is_some());
-        let into = std::slice::from_ref(&luma);
-        let pass = Pass {
+        let compare = u32::from(self.done.is_some());
+        let mut from = vec![&*copy];
+        from.extend(self.done.as_ref().map(|plate| &*plate.luma));
+        Pass {
             pipeline: &pipelines[LUMA],
             uniforms,
-            into,
+            into: std::slice::from_ref(luma),
             from: &from,
             rows: None,
             begins: true,
-        };
-        pass.draw(commands, |encoder| {
+        }
+        .draw(commands, |encoder| {
             // SAFETY: the word is copied by the call; the buffer is retained by the command buffer and holds the one word
             // the pass writes.
             unsafe {
@@ -374,56 +513,39 @@ impl Desks {
                 encoder.setFragmentBuffer_offset_atIndex(Some(&changed), 0, 2);
             }
         })?;
-        desk.seen = Some((luma, *uniforms));
-        lock(&desk.told).waiting = true;
-        let told = desk.told.clone();
+        let Some(done) = &self.done else {
+            return Ok(());
+        };
+        let with = done.number;
+        lock(&self.told).waiting += 1;
+        let told = self.told.clone();
         when_done(commands, move |_| {
             let mut told = lock(&told);
-            told.waiting = false;
-            told.changed = compare == 0 || words(&changed)[0] != 0;
+            told.waiting -= 1;
+            // An answer about a drawing that the pen has gone over since says nothing.
+            if words(&changed)[0] != 0 && !told.drawing && told.done == Some(with) {
+                told.changed = true;
+            }
         });
         Ok(())
     }
-}
 
-/// What a frame has still to do itself.
-pub(super) struct Frame {
-    /// The ink of the sheet to show; none is finished yet without it.
-    pub(super) ink: Option<Map>,
-    /// Whether to hand its picture to [`Desks::look`].
-    pub(super) look: bool,
-}
-
-impl Desk {
-    /// The redraw's ink is what shows from now on.
-    fn finish(&mut self) {
-        if let Some(redraw) = self.redraw.take() {
-            self.shown = Some(Sheet {
-                ink: redraw.ink,
-                luma: redraw.luma,
-                rule: rule_of(&redraw.rule),
-            });
-        }
-        self.stop();
-    }
-
-    fn stop(&self) {
+    fn fail(&mut self) {
+        (self.next, self.done) = (None, None);
         let mut told = lock(&self.told);
-        told.running = false;
-        // what the frames since it began drew was not looked at
-        told.unseen = true;
+        told.up = true;
+        told.after = Instant::now() + Duration::from_secs(1 << 30);
+        (told.drawing, told.changed, told.done) = (false, false, None);
     }
 }
 
-impl Redraw {
-    /// Takes up the picture of `luma`: what its tiles hold.
+impl Plate {
     fn begin(
         device: &ProtocolObject<dyn MTLDevice>,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
-        pipelines: &[Pipeline],
         luma: Map,
         rule: Uniforms,
         (width, height): (usize, usize),
+        number: u64,
     ) -> Result<Self> {
         let tiled = (width.div_ceil(TILE), height.div_ceil(TILE));
         let maps = |index: usize, size: (usize, usize)| -> Result<Vec<Map>> {
@@ -431,104 +553,180 @@ impl Redraw {
             formats.map(|format| map(device, *format, size)).collect()
         };
         let one = |index: usize, size: (usize, usize)| map(device, PASSES[index].1[0], size);
-        let redraw = Self {
-            tiles: maps(TILES, tiled)?,
-            rings: maps(RINGS, tiled)?,
-            small: one(SMALLS, (width.div_ceil(SMALL), height.div_ceil(SMALL)))?,
-            weighed: Some((one(WEIGH, tiled)?, shared(device, 4 * tiled.1)?)),
-            // The marks reach one pixel past the picture: the ink of a pixel reads those beside it.
-            marks: one(MARK, (width + 2, height + 2))?,
-            ink: one(INK, (width, height))?,
+        Ok(Self {
+            number,
             luma,
             rule,
-            rows: Arc::new(Mutex::new(None)),
-            done: 0,
+            ink: one(INK, (width, height))?,
+            work: Some(Work {
+                tiles: maps(TILES, tiled)?,
+                rings: maps(RINGS, tiled)?,
+                small: one(SMALLS, (width.div_ceil(SMALL), height.div_ceil(SMALL)))?,
+                weighed: (one(WEIGH, tiled)?, shared(device, 4 * tiled.1)?),
+                // The marks reach one pixel past the picture: the ink of a pixel reads those beside it.
+                marks: one(MARK, (width + 2, height + 2))?,
+                opened: 0,
+                rows: Arc::new(Mutex::new(None)),
+                done: 0,
+                last: Instant::now(),
+            }),
+        })
+    }
+
+    /// The rows of pixels a frame of `height` may show, those of strips sent before it.
+    fn shown(&self, height: usize) -> usize {
+        match &self.work {
+            None => height,
+            Some(work) if matches!(pen_of(&self.rule), Pen::Line) => {
+                (inked(work.done, height.div_ceil(TILE)) * TILE).min(height)
+            }
+            Some(_) => 0,
+        }
+    }
+
+    /// Sends the next part, in a command buffer of its own: first of what the tiles hold, then of what each row will cost,
+    /// then as many turns as a frame can pay for.
+    fn strip(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        pipelines: &[Pipeline],
+        size: (usize, usize),
+        pace: &Arc<Mutex<Pace>>,
+    ) -> Result<()> {
+        let Some(work) = &mut self.work else {
+            return Ok(());
         };
         let commands = queue
             .commandBuffer()
             .context("a command buffer of the draft look")?;
-        let (small, luma) = (std::slice::from_ref(&redraw.small), &[&*redraw.luma]);
-        redraw.quick(pipelines, &commands, TILES, &redraw.tiles, luma, None)?;
-        redraw.quick(pipelines, &commands, SMALLS, small, luma, None)?;
-        when_done(&commands, |ran| note_run(ran, 0));
-        commands.commit();
-        Ok(redraw)
-    }
-
-    /// The frame after: what the tiles about each hold, and what each row will cost.
-    fn weigh(
-        &self,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
-        pipelines: &[Pipeline],
-        weighed: &Map,
-        weights: Buffer,
-    ) -> Result<()> {
-        let commands = queue
-            .commandBuffer()
-            .context("a command buffer of the draft look")?;
-        let tiles: [&ProtocolObject<dyn MTLTexture>; 2] = [&self.tiles[0], &self.tiles[1]];
-        self.quick(pipelines, &commands, RINGS, &self.rings, &tiles, None)?;
-        self.quick(
+        let sheet = Quick {
             pipelines,
-            &commands,
-            WEIGH,
-            std::slice::from_ref(weighed),
-            &[&self.luma, &self.rings[0]],
-            Some(&weights),
+            commands: &commands,
+            rule: &self.rule,
+        };
+        if work.opened < 2 * OPENING {
+            let (weighs, part) = (work.opened / OPENING == 1, work.opened % OPENING);
+            work.opened += 1;
+            // The tiles need the picture, those about each need all the tiles.
+            let tall = size.1.div_ceil(TILE);
+            let some = tall * part / OPENING..tall * (part + 1) / OPENING;
+            if weighs {
+                let tiles: [&ProtocolObject<dyn MTLTexture>; 2] = [&work.tiles[0], &work.tiles[1]];
+                sheet.draw(RINGS, &work.rings, &tiles, some.clone(), None)?;
+                let from: [&ProtocolObject<dyn MTLTexture>; 2] = [&self.luma, &work.rings[0]];
+                let (map, weights) = &work.weighed;
+                sheet.draw(WEIGH, std::slice::from_ref(map), &from, some, Some(weights))?;
+            } else {
+                sheet.draw(TILES, &work.tiles, &[&self.luma], some.clone(), None)?;
+                let small = std::slice::from_ref(&work.small);
+                let four = TILE / SMALL;
+                let some = some.start * four..(some.end * four).min(size.1.div_ceil(SMALL));
+                sheet.draw(SMALLS, small, &[&self.luma], some, None)?;
+            }
+            let last =
+                (work.opened == 2 * OPENING).then(|| (work.rows.clone(), work.weighed.1.clone()));
+            when_done(&commands, move |ran| {
+                note_run(ran, 0);
+                if let Some((rows, weights)) = last {
+                    *lock(&rows) = Some(words(&weights).to_vec());
+                }
+            });
+            commands.commit();
+            work.last = Instant::now();
+            return Ok(());
+        }
+        let Some(rows) = lock(&work.rows).clone() else {
+            return Ok(());
+        };
+        let weight = work.turns(
+            &commands, pipelines, &self.luma, &self.ink, &self.rule, size, &rows, pace,
         )?;
-        let rows = self.rows.clone();
+        let pace = pace.clone();
         when_done(&commands, move |ran| {
-            note_run(ran, 0);
-            *lock(&rows) = Some(words(&weights).to_vec());
+            lock(&pace).took(((ran.end - ran.start) * 1000.0) as f32, weight);
+            note_run(ran, weight);
         });
         commands.commit();
+        if work.done == STEPS.len() * rows.len() {
+            // The command buffers keep what they still read.
+            self.work = None;
+        }
         Ok(())
     }
+}
 
-    /// One of the quick passes, over all of its maps.
-    fn quick(
+/// The quick passes.
+struct Quick<'a> {
+    pipelines: &'a [Pipeline],
+    commands: &'a ProtocolObject<dyn MTLCommandBuffer>,
+    rule: &'a Uniforms,
+}
+
+impl Quick<'_> {
+    fn draw(
         &self,
-        pipelines: &[Pipeline],
-        commands: &ProtocolObject<dyn MTLCommandBuffer>,
         index: usize,
         into: &[Map],
         from: &[&ProtocolObject<dyn MTLTexture>],
+        rows: Range<usize>,
         weights: Option<&Buffer>,
     ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         Pass {
-            pipeline: &pipelines[index],
-            uniforms: &self.rule,
+            pipeline: &self.pipelines[index],
+            uniforms: self.rule,
             into,
             from,
-            rows: None,
-            begins: true,
+            rows: Some(MTLScissorRect {
+                x: 0,
+                y: rows.start,
+                width: into[0].width(),
+                height: rows.len(),
+            }),
+            begins: rows.start == 0,
         }
-        .draw(commands, |encoder| {
+        .draw(self.commands, |encoder| {
             // SAFETY: the buffer has a word for each row of tiles, which only the weighing writes; the command buffer
             // retains it.
             unsafe { encoder.setFragmentBuffer_offset_atIndex(weights.map(|w| &**w), 0, 1) };
         })
     }
+}
 
-    /// Draws the next rows, as many as a frame can pay for. Whether that was the last of them.
-    fn strip(
+impl Work {
+    /// Encodes the next turns, as many as a frame can pay for and no faster than the pen goes: their weight.
+    fn turns(
         &mut self,
-        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
         pipelines: &[Pipeline],
+        luma: &Map,
+        ink: &Map,
+        rule: &Uniforms,
         (width, height): (usize, usize),
-        pace: &Arc<Mutex<Pace>>,
-    ) -> Result<bool> {
-        if let Some((weighed, weights)) = self.weighed.take() {
-            self.weigh(queue, pipelines, &weighed, weights)?;
-            return Ok(false);
-        }
-        let rows = lock(&self.rows);
-        let Some(rows) = rows.as_ref() else {
-            return Ok(false);
+        rows: &[u32],
+        pace: &Mutex<Pace>,
+    ) -> Result<u32> {
+        let costs = |at: usize| {
+            let (step, row) = turn(at, rows.len());
+            rows[row].saturating_mul(STEPS[step].2)
         };
-        let costs = |at: usize| rows[at % rows.len()].saturating_mul(STEPS[at / rows.len()].2);
         let end = STEPS.len() * rows.len();
-        let most = strip_weight(lock(pace).strip((0..end).map(costs).sum()));
+        let whole = (0..end).map(costs).fold(0, u32::saturating_add);
+        let now = Instant::now();
+        let mut most = lock(pace).strip(whole);
+        if matches!(pen_of(rule), Pen::Line) {
+            // (a frame that came late moves the pen no further than one of a 60th: it goes, it does not jump)
+            let since = (now - self.last).min(Duration::from_secs(1) / 60);
+            let part = since.as_secs_f32() / PLOT.as_secs_f32();
+            most = most.min((whole as f32 * part) as u32);
+        }
+        self.last = now;
+        let most = strip_weight(most);
+        let [near, runs, near_runs] = self.rings.as_slice() else {
+            anyhow::bail!("three maps of the tiles about each");
+        };
         let from = self.done;
         let mut weight = 0u32;
         while self.done < end {
@@ -537,37 +735,25 @@ impl Redraw {
                 break;
             }
             weight = next;
+            let (step, row) = turn(self.done, rows.len());
             self.done += 1;
-        }
-        let commands = queue
-            .commandBuffer()
-            .context("a command buffer of the draft look")?;
-        let [near, runs, near_runs] = self.rings.as_slice() else {
-            anyhow::bail!("three maps of the tiles about each");
-        };
-        let mut at = from;
-        while at < self.done {
-            let (index, first, _) = STEPS[at / rows.len()];
-            let row = at % rows.len();
-            let some = (self.done - at).min(rows.len() - row);
-            at += some;
+            let (index, first, _) = STEPS[step];
             // The marks have the rim's pixel on every side.
-            let (into, wide, tall) = if index == INK {
-                (&self.ink, width, height)
+            let (into, third, wide, tall) = if index == INK {
+                (ink, &self.marks, width, height)
             } else {
-                (&self.marks, width + 2, height + 2)
+                (&self.marks, runs, width + 2, height + 2)
             };
-            let below = if row + some == rows.len() {
+            let below = if row + 1 == rows.len() {
                 tall
             } else {
-                (row + some) * TILE
+                (row + 1) * TILE
             };
-            let third = if index == INK { &self.marks } else { runs };
             Pass {
                 pipeline: &pipelines[index],
-                uniforms: &self.rule,
+                uniforms: rule,
                 into: std::slice::from_ref(into),
-                from: &[&self.luma, near, third, near_runs, &self.small],
+                from: &[luma, near, third, near_runs, &self.small],
                 rows: Some(MTLScissorRect {
                     x: 0,
                     y: row * TILE,
@@ -576,20 +762,14 @@ impl Redraw {
                 }),
                 begins: row == 0 && matches!(index, MARK | INK),
             }
-            .draw(&commands, |encoder| {
+            .draw(commands, |encoder| {
                 // SAFETY: the word is copied by the call.
                 unsafe {
                     encoder.setFragmentBytes_length_atIndex(NonNull::from(&first).cast(), 4, 1);
                 }
             })?;
         }
-        let pace = pace.clone();
-        when_done(&commands, move |ran| {
-            lock(&pace).took(((ran.end - ran.start) * 1000.0) as f32, weight);
-            note_run(ran, weight);
-        });
-        commands.commit();
-        Ok(self.done == end)
+        Ok(weight)
     }
 }
 
