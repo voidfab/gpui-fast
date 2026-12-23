@@ -12,8 +12,11 @@
 //   draft_tiles    of each tile, its darkest and lightest and its best runs from side to side; draft_rings the same of the
 //                  tiles about it: where the picture is too even to have ink, and where no run is long enough for a ground
 //   draft_small    the darkest and lightest of small tiles, which settle most squares
-//   draft_mark     what each pixel is part of, the costly questions last and only where the tiles leave them open
-//   vulpine_draft_fragment   the ink, on the frame
+//   draft_mark, draft_ask, draft_shape, draft_settle
+//                  what each pixel is part of, the costly questions last and only where the tiles leave them open
+//   draft_ink      the ink
+//   vulpine_draft_show   the ink as far as the pen is, on the frame, and below it the ink before or the wash
+// shader_effect_draft.rs spreads all but the last over several frames; draft_weigh tells it which rows will cost.
 
 constant int TILE = 16;
 constant int SMALL = 4;
@@ -60,10 +63,17 @@ vertex EffectVertex draft_pass_vertex(uint id [[vertex_id]]) {
   return EffectVertex{float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0)};
 }
 
-fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]]) {
-  int2 p = int2(in.position.xy);
-  int3 v = int3(round(clamp(copy.read(uint2(p), 0).rgb, 0.0f, 1.0f) * 255.0f));
-  return float((54 * v.r + 183 * v.g + 19 * v.b) >> 8) / 255.0f;
+// The picture's luma, and whether it is another than the one the finished ink was drawn from.
+fragment float draft_luma(EffectVertex in [[stage_in]], Map copy [[texture(0)]], Map shown [[texture(1)]],
+                          constant uint &compare [[buffer(1)]], device atomic_uint &changed [[buffer(2)]]) {
+  uint2 p = uint2(in.position.xy);
+  int3 v = int3(round(clamp(copy.read(p, 0).rgb, 0.0f, 1.0f) * 255.0f));
+  int luma = (54 * v.r + 183 * v.g + 19 * v.b) >> 8;
+  // Asked before it is written: a page that moved differs in millions of places, and as many writes of one word cost 10 ms.
+  if (compare != 0 && whole(shown.read(p, 0).r) != luma && atomic_load_explicit(&changed, memory_order_relaxed) == 0) {
+    atomic_store_explicit(&changed, 1, memory_order_relaxed);
+  }
+  return float(luma) / 255.0f;
 }
 
 // A tile's darkest and lightest (ends), and its best level run and upright run from side to side: the lightest that a line
@@ -336,51 +346,100 @@ static int3 near(Map luma, int2 p, int around) {
   return a;
 }
 
-// The marks lie on the picture with one pixel of its rim around it.
+// The mark of a pixel is settled in steps, a pass each: a strip lasts as long as its slowest pixel, and the slowest asks some
+// ten thousand places one after another. The marks lie on the picture with one pixel of its rim around it; between the
+// steps a pixel not settled holds what is known of it, LIGHT and DARK in twos.
+constant int ASKED = 1000;   // whether the ground near it is open
+constant int LIGHT = 1002;   // its ink is light; DARK its ink is dark
+constant int SHAPED = 1004;  // and it is in a shape
+constant int LINED = 1006;   // and it is in none
+constant int DARK = 1;
+constant int PLACES = 4;     // that a step asks
+
+struct Place {
+  int2 p;
+  int2 tile;
+  int lo, hi, here, far;
+  int faint;
+
+  bool is_ground(int body) const { return body * 16 < faint || body * FAINT < hi - lo; }
+  int body(bool light) const { return light ? here - lo : hi - here; }
+  Ink ink(Map luma, bool light) const { return ink_from(luma, light, body(light) + 2 * (light ? lo : 255 - hi)); }
+};
+
+static Place place_of(Map luma, Rule r, int2 p) {
+  int3 a = near(luma, p, r.around);
+  return Place{p, max(p, 0) / TILE, a.x, a.y, whole(at(luma, p).r), a.z, 3 * max(r.threshold, 5)};
+}
+
+// First what is ground at once, and which way the ink goes where that needs no asking.
 fragment uint draft_mark(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
-                         Map rings [[texture(1)]], Map runs [[texture(2)]], Map near_runs [[texture(3)]],
-                         Map small [[texture(4)]]) {
+                         Map rings [[texture(1)]]) {
   int2 p = int2(in.position.xy) - 1;
   Rule r = rule_of(e);
-  int faint = 3 * max(r.threshold, 5);
   float4 ends = at(rings, max(p, 0) / TILE);
-  if (whole(ends.g - ends.r) * 16 < faint) return GROUND;
-  int3 a = near(luma, p, r.around);
-  int lo = a.x;
-  int hi = a.y;
-  int here = whole(at(luma, p).r);
-  auto is_ground = [&](int body) { return body * 16 < faint || body * FAINT < hi - lo; };
-  if (is_ground(max(here - lo, hi - here))) return GROUND;
-  bool light = a.z < 8 * (lo + hi);
-  bool named = r.tone == 1;
-  if (r.tone != 0 && light != named) {
-    // The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here.
-    Ink ground = ink_from(luma, !light, light ? 511 - (lo + hi) : lo + hi);
-    bool open = false;
-    if (!ground.surely_cell(at(near_runs, max(p, 0) / TILE), r.reach)) {
-      for (int k = 0; k < 16 && !open; ++k) {
-        int2 q = p + NEAR[k] * r.around / 9;
-        open = ground.on(q) && !ground.cell(runs, q, r.reach) && ground.square(small, q, r.reach + 1);
-      }
+  if (whole(ends.g - ends.r) * 16 < 3 * max(r.threshold, 5)) return GROUND;
+  Place a = place_of(luma, r, p);
+  if (a.is_ground(max(a.here - a.lo, a.hi - a.here))) return GROUND;
+  bool light = a.far < 8 * (a.lo + a.hi);
+  return r.tone != 0 && light != (r.tone == 1) ? ASKED : light ? LIGHT : LIGHT + DARK;
+}
+
+// The ground: under the middle level when light words lie on it, else from it up. It has to be wide near here. Four of the
+// sixteen places from `first`.
+fragment uint draft_ask(EffectVertex in [[stage_in]], uint mark [[color(0)]], constant VulpineEffect &e [[buffer(0)]],
+                        constant uint &first [[buffer(1)]], Map luma [[texture(0)]], Map rings [[texture(1)]],
+                        Map runs [[texture(2)]], Map near_runs [[texture(3)]], Map small [[texture(4)]]) {
+  if (mark != uint(ASKED)) return mark;
+  Rule r = rule_of(e);
+  Place a = place_of(luma, r, int2(in.position.xy) - 1);
+  bool light = r.tone != 1;
+  Ink ground = ink_from(luma, !light, light ? 511 - (a.lo + a.hi) : a.lo + a.hi);
+  if (ground.surely_cell(at(near_runs, a.tile), r.reach)) return light ? LIGHT + DARK : LIGHT;
+  for (int k = 0; k < PLACES; ++k) {
+    int2 q = a.p + NEAR[int(first) + k] * r.around / 9;
+    if (ground.on(q) && !ground.cell(runs, q, r.reach) && ground.square(small, q, r.reach + 1)) {
+      return light ? LIGHT : LIGHT + DARK;
     }
-    if (!open) light = named;
   }
-  int body = light ? here - lo : hi - here;
-  if (is_ground(body)) return GROUND;
-  Ink ink = ink_from(luma, light, body + 2 * (light ? lo : 255 - hi));
-  bool shape = ink.all_of(rings, max(p, 0) / TILE) || ink.square(small, p, r.reach + 1);
+  return ASKED;
+}
+
+// Whether it is in a shape. One still asked has no open ground near it.
+fragment uint draft_shape(EffectVertex in [[stage_in]], uint mark [[color(0)]], constant VulpineEffect &e [[buffer(0)]],
+                          Map luma [[texture(0)]], Map rings [[texture(1)]], Map small [[texture(4)]]) {
+  if (mark < uint(ASKED)) return mark;
+  Rule r = rule_of(e);
+  Place a = place_of(luma, r, int2(in.position.xy) - 1);
+  bool light = mark == uint(ASKED) ? r.tone == 1 : mark == uint(LIGHT);
+  if (a.is_ground(a.body(light))) return GROUND;
+  Ink ink = a.ink(luma, light);
+  int2 p = a.p;
+  bool shape = ink.all_of(rings, a.tile) || ink.square(small, p, r.reach + 1);
   if (!shape) {
     int side = (r.reach * 5 + 3) / 7 + 1;
     shape = (ink.corner(p, side) || ink.corner(p + int2(1, 0), side)) &&
             !(ink.stem(p, int2(1, 0), 3 * r.reach) || ink.stem(p, int2(0, 1), 3 * r.reach) ||
               ink.stem(p, int2(1, 1), 2 * r.reach) || ink.stem(p, int2(1, -1), 2 * r.reach));
   }
-  if (shape) {
-    if (body < HATCHED || !ink.cell(runs, p, r.reach)) return PAPER;
+  return (shape ? SHAPED : LINED) + (light ? 0 : DARK);
+}
+
+// And what of it is drawn.
+fragment uint draft_settle(EffectVertex in [[stage_in]], uint mark [[color(0)]], constant VulpineEffect &e [[buffer(0)]],
+                           Map luma [[texture(0)]], Map runs [[texture(2)]], Map small [[texture(4)]]) {
+  if (mark < uint(ASKED)) return mark;
+  Rule r = rule_of(e);
+  Place a = place_of(luma, r, int2(in.position.xy) - 1);
+  bool light = (mark & DARK) == 0;
+  int body = a.body(light);
+  Ink ink = a.ink(luma, light);
+  if (mark < uint(LINED)) {
+    if (body < HATCHED || !ink.cell(runs, a.p, r.reach)) return PAPER;
     return body >= FILLED ? SOLID : HATCH;
   }
-  if (body < HATCHED && ink.square(small, p, (r.reach + 1) / 2 + 1)) return PAPER;
-  int full = clamp((hi - lo) * 3 / 5, 1, FULL_STROKE);
+  if (body < HATCHED && ink.square(small, a.p, (r.reach + 1) / 2 + 1)) return PAPER;
+  int full = clamp((a.hi - a.lo) * 3 / 5, 1, FULL_STROKE);
   return STROKE + min(body * 255 / full, 255);
 }
 
@@ -466,24 +525,68 @@ struct Sheet {
   }
 };
 
-fragment float4 vulpine_draft_fragment(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
-                                       Map copy [[texture(0)]], Map luma [[texture(1)]], Map rings [[texture(2)]],
-                                       texture2d<uint> marks [[texture(3)]],
-                                       constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
-                                       constant uint &fast_clip_enabled [[buffer(29)]]) {
-  float2 frag = in.position.xy;
-  int2 p = int2(frag - e.region.xy);
+fragment float draft_ink(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
+                         Map rings [[texture(1)]], texture2d<uint> marks [[texture(2)]]) {
+  int2 p = int2(in.position.xy);
   Sheet sheet = {luma, marks, rule_of(e)};
   float4 ends = rings.read(uint2(p / TILE), 0);
   // As in `outline`: a tile this even has no line and no mark, and no shade either.
-  bool blank = round((ends.g - ends.r) * 255.0f) * 8.0f < float(sheet.r.threshold);
-  float ink = blank ? 0.0 : float(sheet.ink(p)) / 255.0;
-  float4 original = copy.read(uint2(p), 0);
+  if (round((ends.g - ends.r) * 255.0f) * 8.0f < float(sheet.r.threshold)) return 0.0f;
+  return float(sheet.ink(p)) / 255.0f;
+}
+
+// What a tile will cost the mark and the ink, added to its row's: its pixels, and many times over those that look like ink.
+fragment float draft_weigh(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]], Map luma [[texture(0)]],
+                           Map rings [[texture(1)]], device atomic_uint *rows [[buffer(1)]]) {
+  int2 tile = int2(in.position.xy);
+  Rule r = rule_of(e);
+  float4 ends = rings.read(uint2(tile), 0);
+  int lo = whole(ends.r);
+  int hi = whole(ends.g);
+  bool even = (hi - lo) * 16 < 3 * max(r.threshold, 5);
+  uint weight = even ? TILE : TILE * TILE;
+  for (int k = 0; !even && k < TILE * TILE; ++k) {
+    int v = whole(at(luma, tile * TILE + int2(k % TILE, k / TILE)).r);
+    if ((r.tone == 1 ? v - lo : hi - v) * FAINT >= hi - lo) weight += 8;
+  }
+  atomic_fetch_add_explicit(&rows[tile.y], weight, memory_order_relaxed);
+  return 0.0f;
+}
+
+// The page while its drawing is not there: how light it is against its ground, as ink on the paper. The curve lifts the
+// middle, so that a dim word stays a word.
+static float wash(float luma, bool dark_page) {
+  float off = dark_page ? 1.0f - luma : luma;
+  return 1.0f - off * off;
+}
+
+// The rows of the drawing over the group that the pen has done, its line, and what it has not come to: the drawing before, or
+// the wash. The group shows through by what the mix leaves.
+fragment float4 vulpine_draft_show(EffectVertex in [[stage_in]], constant VulpineEffect &e [[buffer(0)]],
+                                   constant uint4 &rows [[buffer(1)]], Map above [[texture(0)]], Map below [[texture(1)]],
+                                   constant FastRoundedClip *fast_clip_shapes [[buffer(28)]],
+                                   constant uint &fast_clip_enabled [[buffer(29)]]) {
+  float2 frag = in.position.xy;
   float amount = clamp(e.look.y, 0.0, 1.0);
-  float4 color = float4(mix(original.rgb, mix(e.ground.rgb, e.crt.rgb, ink), amount), mix(original.a, 1.0, amount));
   float coverage = 1.0;
   for (uint index = 0; index < fast_clip_enabled; ++index) {
     coverage = min(coverage, clip_coverage(frag, fast_clip_shapes[index]));
   }
-  return color * coverage;
+  uint2 p = uint2(frag - e.region.xy);
+  float drawn;
+  // The carriage: a small frame on the line with a pen in its middle, in units of the line's width.
+  float line = floor(e.crt.w);
+  float2 off = rows.z == 0 ? float2(1e3) : abs(float2(p) + 0.5 - float2(rows.z, rows.x + line * 0.5)) / max(line, 1.0);
+  if (rows.x > 0 && off.x < 8.0 && off.y < 4.5 && off.x + off.y < 11.5) {
+    bool inside = off.x < 7.0 && off.y < 3.5 && off.x + off.y < 9.5;
+    drawn = !inside || off.y < 0.5 || dot(off, off) < 4.0 ? 1.0 : 0.0;
+  } else if (p.y < rows.x) {
+    drawn = above.read(p, 0).r;
+  } else if (rows.x > 0 && p.y < rows.x + uint(e.crt.w)) {
+    drawn = 1.0;
+  } else {
+    drawn = below.read(p, 0).r;
+    if (rows.y != 0) drawn = wash(drawn, int(e.tone.y) == 1);
+  }
+  return float4(mix(e.ground.rgb, e.crt.rgb, drawn), 1.0) * (amount * coverage);
 }

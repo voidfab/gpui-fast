@@ -30,7 +30,9 @@
 //! * kind 1.0, the draft look (HFX29), reads the values after mix its own way:
 //!   threshold / 2040, shade / 255, line width / 2, the ground's tone / 2
 //!   (0 any, 1 dark, 2 light), reach / 12, hatch / 12, paper red, green,
-//!   blue, around / 24, ink red, green, blue, and one spare. The whole numbers
+//!   blue, around / 24, ink red, green, blue, and the pen / 8: its line's
+//!   device px (a half more: a carriage rides on it), 0 for a drawing that appears whole, 8 for none while the page
+//!   moves. The whole numbers
 //!   are vulpine-gpui-looks' `draft::InkRule`, in device pixels.
 //!
 //! A frame that cannot read its target (a framebuffer-only drawable), an empty
@@ -63,6 +65,8 @@ const SOURCE: &str = include_str!("shader_effect.metal");
 
 #[path = "shader_effect_draft.rs"]
 mod draft;
+pub(crate) use draft::Desks;
+pub use draft::{DraftWants, draft_wants};
 
 /// The kind the draft look has: its own passes and shader library, and its own reading of the values.
 const DRAFT: u32 = 4;
@@ -197,7 +201,12 @@ impl Effect {
                 whole(v[7], 12.0, 2.0),
             ];
             uniforms.ground = [v[8], v[9], v[10], whole(v[11], 24.0, 1.0)];
-            uniforms.crt = [v[12], v[13], v[14], 0.0];
+            uniforms.crt = [
+                v[12],
+                v[13],
+                v[14],
+                (v[15] * 16.0).clamp(0.0, 16.0).round() / 2.0,
+            ];
         }
         uniforms
     }
@@ -226,101 +235,153 @@ impl Effect {
         let Some(pipeline) = pipeline(&renderer.device, format, self.kind() == DRAFT) else {
             return Ok(encoder);
         };
-        let (x, y, width, height) = region;
-        // A level for every halving down to one texel: the ASCII pass samples
-        // a cell's average at the level whose texels span one cell. The draft
-        // look reads whole pixels only.
-        let levels = if self.kind() == DRAFT {
-            1
-        } else {
-            (usize::BITS - width.max(height).leading_zeros()) as usize
-        };
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: the region is non-empty and inside the target, so its size
-        // and the level count it implies are valid for a 2D texture.
-        unsafe {
-            descriptor.setWidth(width);
-            descriptor.setHeight(height);
-            descriptor.setMipmapLevelCount(levels);
+        if self.kind() == DRAFT {
+            return self.apply_draft(
+                renderer, texture, viewport, commands, encoder, rebind, region, &pipeline,
+            );
         }
-        descriptor.setPixelFormat(format);
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+        let (_, _, width, height) = region;
+        // A level for every halving down to one texel: the ASCII pass samples
+        // a cell's average at the level whose texels span one cell.
+        let levels = (usize::BITS - width.max(height).leading_zeros()) as usize;
         // Made for this frame and dropped once it is encoded: Metal keeps it
         // until the command buffer completes, so a window at rest holds none.
-        let Some(copy) = renderer.device.newTextureWithDescriptor(&descriptor) else {
-            warn_once("the effect's copy texture could not be made");
+        let Some(copy) = new_copy(renderer, format, region, levels) else {
             return Ok(encoder);
         };
         // A command buffer encodes one pass at a time: the group's render pass
         // ends before the copy's blit encoder is made (Metal asserts otherwise).
         encoder.endEncoding();
-        let Some(blit) = commands.blitCommandEncoder() else {
-            warn_once("no blit encoder for the effect's copy");
-            let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
-            rebind(&encoder);
-            return Ok(encoder);
-        };
-        // SAFETY: the source region lies inside `texture` (see `region`), the
-        // copy is that region's size at level 0, and both textures outlive the
-        // command buffer's encoding.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                texture,
-                0,
-                0,
-                MTLOrigin { x, y, z: 0 },
-                MTLSize {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                &copy,
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-            );
-        }
-        if levels > 1 {
-            blit.generateMipmapsForTexture(&copy);
-        }
-        blit.endEncoding();
-
-        let uniforms = self.uniforms(region, viewport);
-        let maps = if self.kind() == DRAFT {
-            draft::encode(
-                &renderer.device,
-                commands,
-                &copy,
-                &uniforms,
-                (width, height),
-            )
-            .inspect_err(|error| warn_once(&error.to_string()))
-            .unwrap_or_default()
-        } else {
-            None
-        };
+        let copied = copy_region(commands, texture, region, &copy, levels);
         let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
         rebind(&encoder);
-        if self.kind() == DRAFT && maps.is_none() {
-            return Ok(encoder);
-        }
-        let size = std::mem::size_of::<Uniforms>();
-        let bytes = NonNull::from(&uniforms).cast();
-        encoder.setRenderPipelineState(&pipeline);
-        // SAFETY: `uniforms` is live for these calls, which copy its bytes into
-        // the slots the effect's shaders read (VulpineEffect at buffer 0), and
-        // the copy texture is retained by the encoder until the buffer completes.
-        unsafe {
-            encoder.setVertexBytes_length_atIndex(bytes, size, 0);
-            encoder.setFragmentBytes_length_atIndex(bytes, size, 0);
-            encoder.setFragmentTexture_atIndex(Some(&copy), 0);
-            for (index, map) in maps.iter().flatten().enumerate() {
-                encoder.setFragmentTexture_atIndex(Some(map), index + 1);
-            }
-            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+        if copied {
+            draw_over(&encoder, &pipeline, &self.uniforms(region, viewport), &copy);
         }
         Ok(encoder)
+    }
+
+    /// The draft look's `apply`: as much of the page's drawing as there is, over the one before or the wash (see `draft`).
+    fn apply_draft(
+        &self,
+        renderer: &MetalRenderer,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport: Size<DevicePixels>,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+        rebind: impl Fn(&ProtocolObject<dyn MTLRenderCommandEncoder>),
+        region: (usize, usize, usize, usize),
+        pipeline: &Pipeline,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let uniforms = self.uniforms(region, viewport);
+        let size = (region.2, region.3);
+        encoder.endEncoding();
+        let copy = || {
+            let copy = new_copy(renderer, texture.pixelFormat(), region, 1)?;
+            copy_region(commands, texture, region, &copy, 1).then_some(copy)
+        };
+        let frame = renderer
+            .drafts
+            .borrow_mut()
+            .frame(&renderer.device, commands, copy, &uniforms, size)
+            .inspect_err(|error| warn_once(&error.to_string()))
+            .ok();
+        let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
+        rebind(&encoder);
+        if let Some(frame) = &frame {
+            // SAFETY: the four words are copied by the call, and the encoder retains the texture.
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(&frame.below), 1);
+                encoder.setFragmentBytes_length_atIndex(NonNull::from(&frame.rows).cast(), 16, 1);
+            }
+            draw_over(&encoder, pipeline, &uniforms, &frame.above);
+        }
+        Ok(encoder)
+    }
+}
+
+/// A texture of the region's size for its copy.
+fn new_copy(
+    renderer: &MetalRenderer,
+    format: MTLPixelFormat,
+    (_, _, width, height): (usize, usize, usize, usize),
+    levels: usize,
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: the region is non-empty and inside the target, so its size
+    // and the level count it implies are valid for a 2D texture.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+        descriptor.setMipmapLevelCount(levels);
+    }
+    descriptor.setPixelFormat(format);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+    let copy = renderer.device.newTextureWithDescriptor(&descriptor);
+    if copy.is_none() {
+        warn_once("the effect's copy texture could not be made");
+    }
+    copy
+}
+
+/// Copies the region into `copy` and fills its levels; no encoder may be open on `commands`.
+fn copy_region(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    (x, y, width, height): (usize, usize, usize, usize),
+    copy: &ProtocolObject<dyn MTLTexture>,
+    levels: usize,
+) -> bool {
+    let Some(blit) = commands.blitCommandEncoder() else {
+        warn_once("no blit encoder for the effect's copy");
+        return false;
+    };
+    // SAFETY: the source region lies inside `texture` (see `Effect::region`), the
+    // copy is that region's size at level 0, and both textures outlive the
+    // command buffer's encoding.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            texture,
+            0,
+            0,
+            MTLOrigin { x, y, z: 0 },
+            MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+            copy,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+    if levels > 1 {
+        blit.generateMipmapsForTexture(copy);
+    }
+    blit.endEncoding();
+    true
+}
+
+/// Draws the effect's quad, its fragment shader reading `picture`.
+fn draw_over(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    pipeline: &Pipeline,
+    uniforms: &Uniforms,
+    picture: &ProtocolObject<dyn MTLTexture>,
+) {
+    let size = std::mem::size_of::<Uniforms>();
+    let bytes = NonNull::from(uniforms).cast();
+    encoder.setRenderPipelineState(pipeline);
+    // SAFETY: `uniforms` is live for these calls, which copy its bytes into
+    // the slots the effect's shaders read (VulpineEffect at buffer 0), and
+    // the texture is retained by the encoder until the buffer completes.
+    unsafe {
+        encoder.setVertexBytes_length_atIndex(bytes, size, 0);
+        encoder.setFragmentBytes_length_atIndex(bytes, size, 0);
+        encoder.setFragmentTexture_atIndex(Some(picture), 0);
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
     }
 }
 
@@ -379,7 +440,7 @@ fn build(
     };
     let vertex = function("vulpine_effect_vertex")?;
     let fragment = function(if draft {
-        "vulpine_draft_fragment"
+        "vulpine_draft_show"
     } else {
         "vulpine_effect_fragment"
     })?;
@@ -443,6 +504,16 @@ pub(crate) fn time_frame(commands: &ProtocolObject<dyn MTLCommandBuffer>) {
     // `render_frame` handler is; it only reads the buffer and locks GPU_MS.
     unsafe {
         commands.addCompletedHandler(RcBlock::as_ptr(&block));
+    }
+}
+
+/// The draft look's strip went to the GPU after a frame and took `ms` more: that frame's time has it too.
+fn time_strip(ms: f64) {
+    if timing()
+        && let Ok(mut times) = GPU_MS.lock()
+        && let Some(last) = times.last_mut()
+    {
+        *last += ms.max(0.0);
     }
 }
 

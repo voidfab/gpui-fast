@@ -182,6 +182,9 @@ pub struct MetalRenderer {
     pub(crate) gpu_paint: crate::gpu_painter::RendererState,
     /// vulpine (FOX9-a010dd): backdrop blur's pipelines and scratch, made on the first frame that blurs.
     pub(crate) backdrop: crate::fast::backdrop::Backdrop,
+    /// vulpine (HFX29): the draft look's sheets, one for each group that has it.
+    #[cfg(feature = "vulpine-effect")]
+    pub(crate) drafts: std::cell::RefCell<crate::fast::shader_effect::Desks>,
 }
 
 #[repr(C)]
@@ -496,6 +499,8 @@ impl MetalRenderer {
             fast_layers: crate::fast::layers::TileCache::default(),
             gpu_paint: crate::gpu_painter::RendererState::default(),
             backdrop,
+            #[cfg(feature = "vulpine-effect")]
+            drafts: Default::default(),
         })
     }
 
@@ -767,6 +772,10 @@ impl MetalRenderer {
         )?;
         crate::fast::backdrop::finish_frame(self, &command_buffer, &frame)?;
         crate::gpu_painter::time_frame(&command_buffer);
+        #[cfg(feature = "vulpine-effect")]
+        self.drafts
+            .get_mut()
+            .end_frame(&self.device, &self.command_queue, &command_buffer);
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));

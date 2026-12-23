@@ -3,7 +3,7 @@
 //! (vulpine HFX29): the card and the ink are pictures made by vulpine-gpui-looks' `draft::draw`, which this fork does not
 //! depend on. The ASCII and CRT looks are held to the pictures they drew before the draft look came.
 
-use super::{Effect, MAGIC, SLOTS};
+use super::{DraftWants, Effect, MAGIC, SLOTS};
 use crate::fast::rounded_clip::default_mask;
 use crate::metal_renderer::{MetalRenderer, new_command_encoder_for_texture};
 use anyhow::{Context as _, Result};
@@ -20,7 +20,13 @@ use objc2_metal::{
     MTLPixelFormat, MTLRegion, MTLResource as _, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
-use std::{cell::Cell, ptr::NonNull};
+use std::{
+    cell::Cell,
+    ops::Range,
+    ptr::NonNull,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const CARD: &[u8] = include_bytes!("shader_effect_draft_card.png");
 const INK: &[u8] = include_bytes!("shader_effect_draft_ink.png");
@@ -94,20 +100,33 @@ fn shade(renderer: &MetalRenderer, card: &[[u8; 3]], effect: &Effect) -> Result<
             bytes.extend([b, g, r, 255]);
         }
     }
-    let drawn = frame(renderer, (WIDTH, HEIGHT), &mut bytes, effect)?.0;
+    let drawn = settled(renderer, (WIDTH, HEIGHT), &mut bytes, effect)?;
     Ok(drawn
         .chunks_exact(4)
         .map(|p| [p[2], p[1], p[0], p[3]])
         .collect())
 }
 
-/// One frame of `effect` on a target of these BGRA bytes, alone on the GPU: what it drew, and its GPU time in ms.
+/// One frame of `effect` on a target of these BGRA bytes, alone on the GPU: what it drew, and when it ran on the GPU, in seconds.
 fn frame(
     renderer: &MetalRenderer,
     (width, height): (usize, usize),
     bytes: &mut [u8],
     effect: &Effect,
-) -> Result<(Vec<u8>, f64)> {
+) -> Result<(Vec<u8>, Range<f64>)> {
+    let mut drawn = vec![0; bytes.len()];
+    let ran = run(renderer, (width, height), bytes, effect, Some(&mut drawn))?;
+    Ok((drawn, ran))
+}
+
+/// The same, read back only into `drawn`.
+fn run(
+    renderer: &MetalRenderer,
+    (width, height): (usize, usize),
+    bytes: &mut [u8],
+    effect: &Effect,
+    drawn: Option<&mut Vec<u8>>,
+) -> Result<Range<f64>> {
     let viewport = size(DevicePixels(width as i32), DevicePixels(height as i32));
     autoreleasepool(|_| {
         let target = texture(renderer, width, height, bytes)?;
@@ -125,6 +144,9 @@ fn frame(
             default_mask,
         )?;
         encoder.endEncoding();
+        let mut desks = renderer.drafts.borrow_mut();
+        desks.end_frame(&renderer.device, &renderer.command_queue, &commands);
+        drop(desks);
         commands.commit();
         commands.waitUntilCompleted();
         // SAFETY: plain CFTimeInterval reads of a command buffer that has completed.
@@ -134,18 +156,45 @@ fn frame(
                 msg_send![&*commands, GPUEndTime],
             )
         };
-        let mut drawn = vec![0; bytes.len()];
-        // SAFETY: `drawn` is as long as the region at this row length, and the GPU is done with the texture.
-        unsafe {
-            target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::from(drawn.as_mut_slice()).cast(),
-                width * 4,
-                whole(width, height),
-                0,
-            );
+        if let Some(drawn) = drawn {
+            // SAFETY: `drawn` is as long as the region at this row length, and the GPU is done with the texture.
+            unsafe {
+                target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(drawn.as_mut_slice()).cast(),
+                    width * 4,
+                    whole(width, height),
+                    0,
+                );
+            }
         }
-        Ok((drawn, (end - start) * 1000.0))
+        Ok(start..end)
     })
+}
+
+/// Frames until the look wants no more: the last. (The other looks want none after their first.)
+fn settled(
+    renderer: &MetalRenderer,
+    size: (usize, usize),
+    bytes: &mut [u8],
+    effect: &Effect,
+) -> Result<Vec<u8>> {
+    for _ in 0..4_000 {
+        let (drawn, _) = frame(renderer, size, bytes, effect)?;
+        if wants(renderer) == DraftWants::Nothing {
+            return Ok(drawn);
+        }
+    }
+    anyhow::bail!("the look still wants frames after 4,000")
+}
+
+/// What the look wants once the GPU's answer is in.
+fn wants(renderer: &MetalRenderer) -> DraftWants {
+    loop {
+        match renderer.drafts.borrow().wants() {
+            DraftWants::Answer => std::thread::sleep(Duration::from_millis(1)),
+            wants => return wants,
+        }
+    }
 }
 
 fn whole(width: usize, height: usize) -> MTLRegion {
@@ -225,9 +274,18 @@ const DRAWN: [(bool, Rule); 3] = [
     (false, [96., 1., 6., 8., 3., 18., 0.]),
 ];
 
-/// Every pixel's ink is the CPU rule's; only the last mix of ink into paper may round one level apart.
+/// The card under every rule and both ways of the colors, drawn a turn a frame and in one go.
 #[test]
 fn draft_draws_the_cpu_rules_ink() -> Result<()> {
+    for strip in [1, u32::MAX] {
+        STRIP.set(Some(strip));
+        hold_card()?;
+    }
+    Ok(())
+}
+
+/// Every pixel's ink is the CPU rule's; only the last mix of ink into paper may round one level apart.
+fn hold_card() -> Result<()> {
     let renderer = MetalRenderer::new_headless(Default::default())?;
     let card = card()?;
     let negative: Vec<[u8; 3]> = card.iter().map(|c| c.map(|v| 255 - v)).collect();
@@ -353,10 +411,23 @@ thread_local! {
     static BROKEN: Cell<bool> = const { Cell::new(false) };
     /// Bytes of the maps the draft look made on this thread.
     static MAP_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// A strip's weight on this thread, in place of what the pace allows.
+    static STRIP: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub(super) fn draft_is_broken() -> bool {
     BROKEN.get()
+}
+
+pub(super) fn strip_weight(most: u32) -> u32 {
+    STRIP.get().unwrap_or(most)
+}
+
+/// When the GPU ran the redraws' own command buffers, and their weight (the cost test runs alone).
+static STRIPS: Mutex<Vec<(Range<f64>, u32)>> = Mutex::new(Vec::new());
+
+pub(super) fn note_run(ran: Range<f64>, weight: u32) {
+    STRIPS.lock().unwrap().push((ran, weight));
 }
 
 pub(super) fn count_map(map: &ProtocolObject<dyn MTLTexture>) {
@@ -401,7 +472,15 @@ fn hold_page(
         bounds: place,
         clip: place,
     };
-    let (drawn, _) = frame(&renderer, (width, height), &mut bgra(page), &effect)?;
+    let mut drawn = Vec::new();
+    // a turn a frame, then as many as the pace allows
+    for strip in [Some(1), None] {
+        STRIP.set(strip);
+        renderer.drafts.take();
+        let last = settled(&renderer, (width, height), &mut bgra(page), &effect)?;
+        assert!(drawn.is_empty() || drawn == last, "{name}: the strips show");
+        drawn = last;
+    }
     let wrong: Vec<_> = drawn
         .chunks_exact(4)
         .zip(ink.pixels())
@@ -449,58 +528,509 @@ fn draft_draws_the_cpu_rules_ink_of_whole_pages() -> Result<()> {
     Ok(())
 }
 
-/// GPU ms a frame of the draft and the CRT look on whole pictures of a page, turn about, each frame on the picture itself
-/// and ended before the next is sent: `VULPINE_DRAFT_COST` names PNGs, a light page's with "plain" in its name, and
-/// `VULPINE_DRAFT_FRAMES` how many frames of each (10). It fails, and stops, on a first frame over 50 ms or after 15 s.
-#[test]
-#[ignore = "timed on Metal: run by name with VULPINE_DRAFT_COST=a.png:b.png"]
-fn draft_costs_beside_crt() -> Result<()> {
-    let names = std::env::var("VULPINE_DRAFT_COST").context("VULPINE_DRAFT_COST names pictures")?;
-    let frames = std::env::var("VULPINE_DRAFT_FRAMES").map_or(Ok(10), |n| n.parse::<usize>())?;
-    let started = std::time::Instant::now();
-    let renderer = MetalRenderer::new_headless(Default::default())?;
-    for name in names.split(':') {
-        let page = image::open(name)?.into_rgb8();
-        let (width, height) = (page.width() as usize, page.height() as usize);
-        let mut bytes = bgra(&page);
-        let place = bounds(0, 0, width, height);
-        let rule = DRAWN[usize::from(name.contains("plain"))].1;
-        let looks = [CRT, draft_values(rule, PAPER, DARK_INK, 1.0)].map(|values| Effect {
-            values,
-            bounds: place,
-            clip: place,
-        });
-        let mut times = [Vec::new(), Vec::new()];
-        // The first frame of each counts for nothing but the 50 ms: it wakes the GPU.
-        for turn in 0..2 * (frames + 1) {
-            let which = usize::from(matches!(turn % 4, 1 | 2));
-            MAP_BYTES.set(0);
-            let (_, ms) = frame(&renderer, (width, height), &mut bytes, &looks[which])?;
-            if turn < 2 {
-                println!(
-                    "first frame, look {which}: {ms:.2} ms, maps {} bytes",
-                    MAP_BYTES.get()
-                );
-                anyhow::ensure!(ms <= 50.0, "a frame of {ms:.1} ms: stopped");
-            } else {
-                times[which].push(ms);
-            }
-            anyhow::ensure!(started.elapsed().as_secs() < 15, "stopped after 15 s");
+const PAGE: &[u8] = include_bytes!("shader_effect_draft_page.png");
+/// The pen's line in the drawings that have one, in pixels, and the value that lifts it.
+const PEN: usize = 2;
+const UP: usize = 8;
+
+/// Black ink on white, so that a drawn byte is 255 less its ink.
+fn draft(size: (usize, usize), rule: Rule, pen: usize) -> Effect {
+    let place = bounds(0, 0, size.0, size.1);
+    let mut values = draft_values(rule, [1.0; 3], [0.0; 3], 1.0);
+    values[SLOTS * 4 - 1] = pen as f32 / 8.0;
+    Effect {
+        values,
+        bounds: place,
+        clip: place,
+    }
+}
+
+/// A picture, the wash of it (a dark page's), and its finished drawing, as BGRA bytes.
+struct Picture {
+    size: (usize, usize),
+    page: Vec<u8>,
+    wash: Vec<u8>,
+    drawing: Vec<u8>,
+}
+
+impl Picture {
+    fn of(image: &image::RgbImage) -> Result<Self> {
+        let size = (image.width() as usize, image.height() as usize);
+        let mut page = bgra(image);
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let look = draft(size, DRAWN[0].1, 0);
+        STRIP.set(None);
+        let drawing = settled(&renderer, size, &mut page, &look)?;
+        let wash = |p: &[u8]| {
+            let (r, g, b) = (u32::from(p[2]), u32::from(p[1]), u32::from(p[0]));
+            let light = ((54 * r + 183 * g + 19 * b) >> 8) as f32 / 255.0;
+            let bare = ((1.0 - light) * (1.0 - light) * 255.0).round() as u8;
+            [bare, bare, bare, 255]
+        };
+        Ok(Self {
+            size,
+            wash: page.chunks_exact(4).flat_map(wash).collect(),
+            page,
+            drawing,
+        })
+    }
+
+    /// How many rows of this drawing `drawn` shows, if it is them, the pen's line and then all of `below`, each to the pixel
+    /// (a wash to a level, for its rounding).
+    fn over(&self, below: &[u8], drawn: &[u8]) -> Option<usize> {
+        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+        let row = self.size.0 * 4;
+        let is = |rows: usize| {
+            let under = (if rows > 0 { rows + PEN } else { 0 }).min(self.size.1);
+            let mut pen = drawn[rows * row..under * row].chunks_exact(4);
+            drawn[..rows * row] == self.drawing[..rows * row]
+                && pen.all(|p| p == [0, 0, 0, 255])
+                && near(&drawn[under * row..], &below[under * row..])
+        };
+        if drawn == self.drawing {
+            return Some(self.size.1);
         }
-        let mut load = [0f64; 3];
-        // SAFETY: `load` has room for the three averages asked for.
-        unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-        for (look, times) in ["CRT", "draft"].iter().zip(&mut times) {
-            times.sort_by(f64::total_cmp);
-            let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
-            println!(
-                "effect cost {width} x {height} {look}: n={} gpu {:.2} / {:.2} ms (median / p95), load {:.1}, {name}",
-                times.len(),
-                at(0.5),
-                at(0.95),
-                load[0]
+        let whole = self.size.1.div_ceil(16);
+        (0..=whole)
+            .map(|at| (at * 16).min(self.size.1))
+            .find(|rows| is(*rows))
+    }
+}
+
+/// The page, the page with a button pressed (a part of it turned to its negative), and another page (it upside down).
+fn pictures() -> Result<[Picture; 3]> {
+    let page = image::load_from_memory(PAGE)?.into_rgb8();
+    let mut pressed = page.clone();
+    for y in 300..340 {
+        for x in 100..260 {
+            pressed.get_pixel_mut(x, y).0 = page.get_pixel(x, y).0.map(|v| 255 - v);
+        }
+    }
+    let other = image::imageops::rotate180(&page);
+    Ok([
+        Picture::of(&page)?,
+        Picture::of(&pressed)?,
+        Picture::of(&other)?,
+    ])
+}
+
+/// A page that beats: the pen goes over it from the top, and starts again when it is through. Every row on screen is the CPU
+/// rule's of one picture, the one the pen started on above it and the one before that below it, with one border; the first
+/// drawing goes over the wash of its own picture. Once the beats stop, the last picture is drawn and no frame is wanted.
+#[test]
+fn draft_goes_over_the_drawing_before_with_one_border() -> Result<()> {
+    let pictures = pictures()?;
+    let size = (800, 600);
+    let look = draft(size, DRAWN[0].1, PEN);
+    STRIP.set(Some(2_000_000));
+    // a beat faster than a drawing, about as fast, slower, and one in every frame
+    for beat in [23, 50, 170, 1] {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        // the picture above the pen, the one below it, and how far the pen was
+        let (mut above, mut below, mut rows) = (0, None::<usize>, 0);
+        let (mut sheets, mut borders) = (0, 0);
+        for at in 0.. {
+            let last = at >= 600;
+            let now = if last { 2 } else { at / beat % 3 };
+            let picture = &pictures[now];
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            let shows = |above: usize, below: Option<usize>| {
+                let under = below.map_or(&pictures[above].wash, |k| &pictures[k].drawing);
+                pictures[above].over(under, &drawn)
+            };
+            let goes_on = |above: &usize| {
+                let found = shows(*above, below).filter(|found| *found >= rows && rows > 0);
+                found.map(|found| (*above, found))
+            };
+            // two pictures that are the same as far as the pen has come are told apart when it comes to where they differ
+            let found = goes_on(&above).or_else(|| (0..3).find_map(|k| goes_on(&k)));
+            if let Some(found) = found.filter(|(k, _)| rows < 600 || *k == above) {
+                (above, rows) = found;
+            } else {
+                // a new drawing: over the one before it, which was done, or the first of all
+                let differs = |k: usize| {
+                    let rows = drawn
+                        .chunks(800 * 4)
+                        .zip(pictures[k].drawing.chunks(800 * 4));
+                    let mut rows = rows.enumerate().filter(|(_, (a, b))| a != b);
+                    (
+                        rows.next().map(|(y, _)| y),
+                        rows.next_back().map(|(y, _)| y),
+                    )
+                };
+                assert!(
+                    rows == 0 || rows == 600,
+                    "beat {beat}, frame {at} of {now}: {rows} rows of {above} over {below:?}, then another; it is none of them \
+                     from the rows {:?}",
+                    [0, 1, 2].map(differs)
+                );
+                let before = (rows == 600).then_some(above).or(below);
+                let found = (0..3).find_map(|k| shows(k, before).map(|rows| (k, rows)));
+                let (k, found) = found.with_context(|| format!("beat {beat}, frame {at}: torn"))?;
+                sheets += usize::from(rows == 600 && found < 600);
+                (above, below, rows) = (k, before, found);
+            }
+            borders += usize::from(rows > 0 && rows < 600);
+            if last && wants(&renderer) == DraftWants::Nothing {
+                assert_eq!((above, rows), (2, 600), "beat {beat}: the last picture");
+                break;
+            }
+            anyhow::ensure!(at < 3_000, "beat {beat}: no end");
+        }
+        println!("beat {beat}: {sheets} drawings over another, {borders} frames with a border");
+        assert!(
+            sheets >= 2 && borders > 50,
+            "beat {beat}: {sheets}, {borders}"
+        );
+    }
+    Ok(())
+}
+
+/// The page moves under the hand at any moment of a drawing: from that frame on it is the wash of its own picture and wants
+/// nothing, and the next drawing begins over the wash, a rest after it.
+#[test]
+fn draft_is_the_wash_while_the_pen_is_up() -> Result<()> {
+    let pictures = pictures()?;
+    let size = (800, 600);
+    STRIP.set(Some(2_000_000));
+    for change in [0, 1, 3, 17, 19, 28, 45, 1_000] {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        for _ in 0..=change {
+            let look = draft(size, DRAWN[0].1, PEN);
+            frame(&renderer, size, &mut pictures[0].page.clone(), &look)?;
+            if wants(&renderer) == DraftWants::Nothing {
+                break;
+            }
+        }
+        for turn in 0..6 {
+            let picture = &pictures[turn % 3];
+            let look = draft(size, DRAWN[0].1, UP);
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            assert_eq!(
+                picture.over(&picture.wash, &drawn),
+                Some(0),
+                "change {change}, {turn}"
+            );
+            assert_eq!(renderer.drafts.borrow().wants(), DraftWants::Nothing);
+        }
+        let let_go = Instant::now();
+        let picture = &pictures[1];
+        let mut most = 0;
+        while most < 600 {
+            let look = draft(size, DRAWN[0].1, PEN);
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            let rows = picture.over(&picture.wash, &drawn).context("torn")?;
+            assert!(rows >= most, "{rows} after {most}");
+            assert!(rows == 0 || let_go.elapsed() >= super::draft::REST / 2);
+            most = rows;
+            anyhow::ensure!(let_go.elapsed().as_secs() < 20, "no end");
+        }
+    }
+    Ok(())
+}
+
+/// A resize in the middle of a drawing: the new size starts with its wash, and none of the old drawing shows.
+#[test]
+fn draft_never_shows_a_drawing_of_the_old_size() -> Result<()> {
+    let page = image::load_from_memory(PAGE)?.into_rgb8();
+    let small = image::imageops::crop_imm(&page, 40, 30, 640, 480).to_image();
+    let (old, new) = (Picture::of(&page)?, Picture::of(&small)?);
+    STRIP.set(Some(2_000_000));
+    for change in [0, 3, 20, 40, 1_000] {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        for (picture, most) in [(&old, change), (&new, 2_000)] {
+            let look = draft(picture.size, DRAWN[0].1, PEN);
+            for at in 0..=most {
+                let mut page = picture.page.clone();
+                let (drawn, _) = frame(&renderer, picture.size, &mut page, &look)?;
+                let rows = picture.over(&picture.wash, &drawn);
+                let rows = rows.with_context(|| format!("change {change}, frame {at}: torn"))?;
+                assert!(at > 0 || rows == 0, "change {change}");
+                if renderer.drafts.borrow().wants() == DraftWants::Nothing {
+                    assert_eq!(rows, picture.size.1);
+                    break;
+                }
+                wants(&renderer);
+                anyhow::ensure!(at < 2_000, "change {change}: no end");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Without a line (less motion) a drawing comes whole, over the wash or over the drawing before, and never in part.
+#[test]
+fn draft_without_a_line_comes_whole() -> Result<()> {
+    let pictures = pictures()?;
+    let size = (800, 600);
+    let look = draft(size, DRAWN[0].1, 0);
+    let renderer = MetalRenderer::new_headless(Default::default())?;
+    let mut before = &pictures[0].wash;
+    for picture in &pictures {
+        let mut whole = false;
+        for at in 0..2_000 {
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            let rows = picture.over(before, &drawn);
+            assert!(matches!(rows, Some(0 | 600)), "frame {at}: {rows:?}");
+            assert!(!whole || rows == Some(600), "frame {at}: it went");
+            whole = rows == Some(600);
+            if wants(&renderer) == DraftWants::Nothing {
+                break;
+            }
+        }
+        assert!(whole, "the drawing did not come");
+        before = &picture.drawing;
+    }
+    Ok(())
+}
+
+/// A pen that comes from an empty part of a page to a full one, where a unit of weight takes five times the GPU (as on the
+/// magic page: 0.4 and 2 ms a million): no strip takes over 5 ms and no drawing over 200 strips, in the first drawing as in
+/// those after it, whatever part of the page is empty.
+#[test]
+fn draft_strips_stay_small_from_an_empty_part_to_a_full_one() {
+    // what the lit page weighs
+    let whole = 305_000_000u32;
+    for empty in [0.05, 0.3, 0.6, 0.9] {
+        let mut pace = super::draft::Pace::default();
+        for sheet in 0..4 {
+            let (mut done, mut strips, mut at) = (0u32, 0, 1.0);
+            while done < whole {
+                let weight = pace.strip(whole).min(whole - done);
+                let full = f64::from(done) >= f64::from(whole) * empty;
+                let ms = weight as f32 * if full { 2e-6 } else { 0.4e-6 };
+                assert!(
+                    ms <= 5.0,
+                    "{empty} empty, drawing {sheet}: a strip of {ms} ms"
+                );
+                pace.took(at..at + f64::from(ms) / 1000.0);
+                at += 1.0 / 60.0;
+                (done, strips) = (done + weight, strips + 1);
+            }
+            assert!(
+                strips <= 200,
+                "{empty} empty, drawing {sheet}: {strips} strips"
             );
         }
     }
+}
+
+/// An app's frame that takes the GPU long makes no strip smaller, though the strip's time runs from within it; a strip that
+/// takes long by itself does.
+#[test]
+fn draft_strips_do_not_pay_for_the_apps_own_frame() {
+    let whole = 305_000_000u32;
+    let mut pace = super::draft::Pace::default();
+    let even = pace.strip(whole);
+    for at in 0..50 {
+        let at = f64::from(at) / 60.0;
+        pace.framed(at + 0.009);
+        pace.took(at + 0.001..at + 0.011);
+        assert_eq!(pace.strip(whole), even);
+    }
+    pace.took(2.0..2.010);
+    assert!(pace.strip(whole) < even);
+}
+
+/// The carriage on the pen's line: only in a small box about the line is a frame another than one with a line alone, the line
+/// itself goes on through it, it goes from one side to the other, and the finished drawing has none.
+#[test]
+fn draft_has_a_carriage_on_the_line_and_nowhere_else() -> Result<()> {
+    let picture = &pictures()?[0];
+    let (width, height) = picture.size;
+    STRIP.set(Some(2_000_000));
+    let renderer = MetalRenderer::new_headless(Default::default())?;
+    let mut look = draft(picture.size, DRAWN[0].1, PEN);
+    look.values[SLOTS * 4 - 1] = (PEN as f32 + 0.5) / 8.0;
+    let (mut least, mut most, mut rode) = (width, 0, 0);
+    for at in 0..3_000 {
+        let mut page = picture.page.clone();
+        let (drawn, _) = frame(&renderer, picture.size, &mut page, &look)?;
+        let shown = |y: usize| &drawn[y * width * 4..][..width * 4];
+        let ink = |y: usize| shown(y).chunks_exact(4).all(|p| p[0] == 0);
+        if let Some(line) = (16..height)
+            .step_by(16)
+            .find(|y| ink(*y) && ink(y + PEN - 1))
+        {
+            let (mut left, mut right) = (width, 0);
+            for y in 0..height {
+                let under = if y < line {
+                    &picture.drawing
+                } else {
+                    &picture.wash
+                };
+                let under = &under[y * width * 4..][..width * 4];
+                let off = shown(y).iter().zip(under).map(|(a, b)| a.abs_diff(*b) > 1);
+                for x in off.enumerate().filter(|(_, off)| *off).map(|(x, _)| x / 4) {
+                    let on_the_line = (line..line + PEN).contains(&y);
+                    let near = y + 9 >= line && y < line + PEN + 9;
+                    assert!(on_the_line || near, "frame {at}: {x}, {y}, line {line}");
+                    if !on_the_line {
+                        (left, right) = (left.min(x), right.max(x));
+                    }
+                }
+            }
+            assert!(
+                left < right && right - left < 32,
+                "frame {at}: {left} to {right}"
+            );
+            (least, most, rode) = (least.min(left), most.max(right), rode + 1);
+        }
+        if wants(&renderer) == DraftWants::Nothing {
+            assert!(drawn == picture.drawing, "the finished drawing has none");
+            assert!(
+                rode > 5 && most - least > width / 2,
+                "{rode}: {least} to {most}"
+            );
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no end")
+}
+
+/// Runs a frame and waits for the rest of a 120th of a second.
+fn paced<T>(run: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let done = run();
+    std::thread::sleep(Duration::from_micros(8_333).saturating_sub(began.elapsed()));
+    done
+}
+
+/// GPU ms a frame of the draft look on whole pictures at 120 frames a second: with the pen up on a page that changes with
+/// every frame, turn about with the CRT look; then while a page that rests is drawn; then while the pen goes over a page that
+/// beats every 0.9 s, for 6 s. A frame's ms count its strip and the frame itself. `VULPINE_DRAFT_COST` names PNGs, a light
+/// page's with "plain" in its name. No frame may cost more than 8 ms, a drawing takes 2.5 s at most, and once the page is
+/// drawn as it is nothing is wanted.
+#[test]
+#[ignore = "timed on Metal: run by name with VULPINE_DRAFT_COST=a.png:b.png"]
+fn draft_costs_pen_up_and_pen_down() -> Result<()> {
+    let names = std::env::var("VULPINE_DRAFT_COST").context("VULPINE_DRAFT_COST names pictures")?;
+    let started = Instant::now();
+    let mut over = Vec::new();
+    for name in names.split(':') {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let page = image::open(name)?.into_rgb8();
+        let size = (page.width() as usize, page.height() as usize);
+        let mut bytes = bgra(&page);
+        let place = bounds(0, 0, size.0, size.1);
+        let crt = Effect {
+            values: CRT,
+            bounds: place,
+            clip: place,
+        };
+        let rule = DRAWN[usize::from(name.contains("plain"))].1;
+        let (up, down) = (draft(size, rule, UP), draft(size, rule, PEN));
+        // as the look draws it: with the carriage, but for every other frame of a page at rest
+        let mut rides = draft(size, rule, PEN);
+        rides.values[SLOTS * 4 - 1] = (PEN as f32 + 0.5) / 8.0;
+        let short = name.rsplit('/').next().unwrap_or(name);
+        MAP_BYTES.set(0);
+        let mut show = |what: &str, held: bool, mut all: Vec<(f64, f64, u32)>| {
+            let mut load = [0f64; 3];
+            // SAFETY: `load` has room for the three averages asked for.
+            unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+            let slow: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, (ms, _, _))| *ms > 6.0)
+                .map(|(at, (ms, own, weight))| {
+                    let near = all[at.saturating_sub(4)..(at + 5).min(all.len())].iter();
+                    let near: Vec<_> = near
+                        .map(|(ms, own, weight)| format!("{:.1}/{}", ms - own, weight / 1000))
+                        .collect();
+                    format!(
+                        "{at}: {ms:.2} (own {own:.2}, strip of {}k, about it {near:?})",
+                        weight / 1000
+                    )
+                })
+                .collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let at = |q: f64| all[((all.len() - 1) as f64 * q).round() as usize].0;
+            println!(
+                "effect cost {} x {} {what}: n={} gpu {:.2} / {:.2} / {:.2} ms (median / p95 / most), load {:.1}, {short}; over 6 ms: {slow:?}",
+                size.0,
+                size.1,
+                all.len(),
+                at(0.5),
+                at(0.95),
+                at(1.0),
+                load[0]
+            );
+            if held && at(1.0) > 8.0 {
+                over.push(format!("{short} {what}: {:.2}", at(1.0)));
+            }
+        };
+        let cost = |bytes: &mut [u8], effect: &Effect| -> Result<(f64, f64, u32)> {
+            STRIPS.lock().unwrap().clear();
+            let own = paced(|| run(&renderer, size, bytes, effect, None))?;
+            let mut ms = (own.end - own.start) * 1000.0;
+            let own_ms = ms;
+            let mut weight = 0;
+            for (ran, one) in std::mem::take(&mut *STRIPS.lock().unwrap()) {
+                // Metal runs buffers beside each other: what they share is counted once.
+                let shared = (ran.end.min(own.end) - ran.start.max(own.start)).max(0.0);
+                ms += (ran.end - ran.start - shared) * 1000.0;
+                weight += one;
+            }
+            anyhow::ensure!(ms <= 50.0, "a frame of {ms:.1} ms: stopped");
+            anyhow::ensure!(started.elapsed().as_secs() < 80, "stopped after 80 s");
+            Ok((ms, own_ms, weight))
+        };
+        let mut moving = [Vec::new(), Vec::new()];
+        for turn in 0..1200 {
+            let which = usize::from(matches!(turn % 4, 1 | 2));
+            // the page moves on: eight pixels a frame to the left
+            bytes.rotate_left(4 * 8);
+            moving[which].push(cost(&mut bytes, [&crt, &up][which])?);
+        }
+        let [beside, moving] = moving;
+        show("CRT, moving", false, beside);
+        show("draft, pen up, moving", true, moving);
+        for (what, beats) in [("at rest", 0), ("beating", 6)] {
+            let began = Instant::now();
+            // the hand lets go
+            let mut drawing = vec![cost(&mut bytes, &rides)?];
+            let mut beat = 0;
+            loop {
+                if beat < beats && began.elapsed() >= Duration::from_millis(900) * beat {
+                    bytes.rotate_left(4 * 8);
+                    beat += 1;
+                } else {
+                    match renderer.drafts.borrow().wants() {
+                        DraftWants::Nothing if beat == beats => break,
+                        DraftWants::Answer | DraftWants::Nothing => {
+                            std::thread::sleep(Duration::from_millis(4));
+                            continue;
+                        }
+                        DraftWants::Frame => {}
+                    }
+                }
+                let bare = beats == 0 && drawing.len() % 2 == 0;
+                drawing.push(cost(&mut bytes, if bare { &down } else { &rides })?);
+            }
+            let sheets = renderer.drafts.take().begun();
+            println!(
+                "{short}: {what}, {sheets} drawings so far, {} ms",
+                began.elapsed().as_millis()
+            );
+            if beats == 0 {
+                // the frame's own ms, with the carriage and without it, turn about
+                let own = |odd: usize| {
+                    let mut own: Vec<_> =
+                        drawing.iter().skip(odd).step_by(2).map(|d| d.1).collect();
+                    own.sort_by(f64::total_cmp);
+                    own[own.len() / 2]
+                };
+                println!(
+                    "{short}: the frame itself {:.3} ms with the carriage, {:.3} without (medians)",
+                    own(1),
+                    own(0)
+                );
+            }
+            show(&format!("draft, pen down, {what}"), true, drawing);
+        }
+        println!("{short}: {} MB of maps made in all", MAP_BYTES.get() >> 20);
+    }
+    assert!(over.is_empty(), "over 8 ms: {over:?}");
     Ok(())
 }
