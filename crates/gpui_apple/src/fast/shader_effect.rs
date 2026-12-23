@@ -53,7 +53,7 @@ use objc2_metal::{
     MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use crate::metal_renderer::{new_command_encoder_for_texture, MetalRenderer};
+use crate::metal_renderer::{MetalRenderer, new_command_encoder_for_texture};
 
 /// The hue of a sentinel's border color: no color GPUI builds has it.
 pub(crate) const MAGIC: f32 = -4093.0;
@@ -65,7 +65,7 @@ const SOURCE: &str = include_str!("shader_effect.metal");
 #[path = "shader_effect_draft.rs"]
 mod draft;
 pub(crate) use draft::Desks;
-pub use draft::{draft_wants, DraftWants};
+pub use draft::{DraftWants, draft_wants};
 
 /// The kind the draft look has: its own passes and shader library, and its own reading of the values.
 const DRAFT: u32 = 4;
@@ -77,11 +77,7 @@ fn source_of(kind: u32) -> &'static str {
     if kind == DRAFT && tests::draft_is_broken() {
         return "this is no shader";
     }
-    if kind == DRAFT {
-        draft::SOURCE
-    } else {
-        SOURCE
-    }
+    if kind == DRAFT { draft::SOURCE } else { SOURCE }
 }
 
 /// The uniforms the shader reads (`VulpineEffect` in shader_effect.metal).
@@ -204,7 +200,12 @@ impl Effect {
                 whole(v[7], 12.0, 2.0),
             ];
             uniforms.ground = [v[8], v[9], v[10], whole(v[11], 24.0, 1.0)];
-            uniforms.crt = [v[12], v[13], v[14], (v[15] * 16.0).clamp(0.0, 16.0).round() / 2.0];
+            uniforms.crt = [
+                v[12],
+                v[13],
+                v[14],
+                (v[15] * 16.0).clamp(0.0, 16.0).round() / 2.0,
+            ];
         }
         uniforms
     }
@@ -502,6 +503,16 @@ pub(crate) fn time_frame(commands: &ProtocolObject<dyn MTLCommandBuffer>) {
     // `render_frame` handler is; it only reads the buffer and locks GPU_MS.
     unsafe {
         commands.addCompletedHandler(RcBlock::as_ptr(&block));
+    }
+}
+
+/// The draft look's strip went to the GPU after a frame and took `ms` more: that frame's time has it too.
+fn time_strip(ms: f64) {
+    if timing()
+        && let Ok(mut times) = GPU_MS.lock()
+        && let Some(last) = times.last_mut()
+    {
+        *last += ms.max(0.0);
     }
 }
 

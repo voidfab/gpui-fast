@@ -233,6 +233,7 @@ impl Pace {
     /// before it: only what comes after that is the strip's own.
     pub(super) fn took(&mut self, ran: Range<f64>) {
         let ms = ((ran.end - ran.start.max(self.frame)) * 1000.0) as f32;
+        super::time_strip(f64::from(ms));
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
