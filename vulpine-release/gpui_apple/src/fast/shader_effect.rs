@@ -25,7 +25,13 @@
 //! * the sixteen values, in order: kind (0.25 ASCII, 0.5 CRT), mix, cell / 64
 //!   (device px), tint, curve / 4, level, scanlines, (phase + 1) / 3, ground
 //!   red, green, blue, threshold, curvature, aberration / 8 (device px),
-//!   vignette, glow.
+//!   vignette, glow. A kind this renderer does not draw (0.75) leaves the
+//!   group as it is;
+//! * kind 1.0, the draft look (HFX29), reads the values after mix its own way:
+//!   threshold / 2040, shade / 255, line width / 2, the ground's tone / 2
+//!   (0 any, 1 dark, 2 light), reach / 12, hatch / 12, paper red, green,
+//!   blue, around / 24, ink red, green, blue, and one spare. The whole numbers
+//!   are vulpine-gpui-looks' `draft::InkRule`, in device pixels.
 //!
 //! A frame that cannot read its target (a framebuffer-only drawable), an empty
 //! region or a pipeline that failed to build draws the group unshaded.
@@ -53,7 +59,13 @@ pub(crate) const MAGIC: f32 = -4093.0;
 /// Slots of four values each.
 pub(crate) const SLOTS: usize = 4;
 
-const SOURCE: &str = include_str!("shader_effect.metal");
+const SOURCE: &str = concat!(
+    include_str!("shader_effect.metal"),
+    include_str!("shader_effect_draft.metal")
+);
+
+/// The kind the draft look has: its own fragment function, and its own reading of the values.
+const DRAFT: u32 = 4;
 
 /// The uniforms the shader reads (`VulpineEffect` in shader_effect.metal).
 #[repr(C)]
@@ -116,7 +128,7 @@ impl Effect {
         (seen.iter().all(|s| *s) && effect.kind() != 0).then_some(effect)
     }
 
-    /// 1 ASCII, 2 CRT, 0 none.
+    /// 1 ASCII, 2 CRT, 4 draft, 0 none.
     fn kind(&self) -> u32 {
         (self.values[0] * 4.0).round() as u32
     }
@@ -133,6 +145,15 @@ impl Effect {
         (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
     }
 
+    /// The fragment function that draws this kind.
+    fn fragment(&self) -> &'static str {
+        if self.kind() == DRAFT {
+            "vulpine_draft_fragment"
+        } else {
+            "vulpine_effect_fragment"
+        }
+    }
+
     fn uniforms(
         &self,
         region: (usize, usize, usize, usize),
@@ -140,7 +161,7 @@ impl Effect {
     ) -> Uniforms {
         let v = &self.values;
         let b = self.bounds;
-        Uniforms {
+        let mut uniforms = Uniforms {
             region: [
                 region.0 as f32,
                 region.1 as f32,
@@ -157,7 +178,27 @@ impl Effect {
                 i32::from(viewport.height) as f32,
             ],
             pad: [0.0; 2],
+        };
+        if self.kind() == DRAFT {
+            // The bounds are the shader's: its fixed arrays are as long as the greatest reach.
+            // `max` then `min` also turns a NaN into the least (`clamp` would keep it).
+            let whole = |v: f32, most: f32, least: f32| (v * most).round().max(least).min(most);
+            uniforms.look = [
+                DRAFT as f32,
+                v[1],
+                whole(v[2], 2040.0, 0.0),
+                whole(v[3], 255.0, 0.0),
+            ];
+            uniforms.tone = [
+                whole(v[4], 2.0, 1.0),
+                whole(v[5], 2.0, 0.0),
+                whole(v[6], 12.0, 1.0),
+                whole(v[7], 12.0, 2.0),
+            ];
+            uniforms.ground = [v[8], v[9], v[10], whole(v[11], 24.0, 1.0)];
+            uniforms.crt = [v[12], v[13], v[14], 0.0];
         }
+        uniforms
     }
 
     /// Ends `encoder`, copies the region, and returns a new encoder on the
@@ -181,7 +222,7 @@ impl Effect {
             return Ok(encoder);
         };
         let format = texture.pixelFormat();
-        let Some(pipeline) = pipeline(&renderer.device, format) else {
+        let Some(pipeline) = pipeline(&renderer.device, format, self.fragment()) else {
             return Ok(encoder);
         };
         let (x, y, width, height) = region;
@@ -258,39 +299,47 @@ impl Effect {
     }
 }
 
-/// The pass's pipeline, built once per device and pixel format from source
+/// The pass's pipeline, built once per device, pixel format and fragment function from source
 /// (the published shader library is left as it is).
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 #[derive(Default)]
 struct Pipelines {
-    built: Vec<(u64, MTLPixelFormat, Option<Pipeline>)>,
+    built: Vec<(u64, MTLPixelFormat, &'static str, Option<Pipeline>)>,
 }
 
 thread_local! {
     static PIPELINES: RefCell<Pipelines> = RefCell::new(Pipelines::default());
 }
 
-fn pipeline(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat) -> Option<Pipeline> {
+fn pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    format: MTLPixelFormat,
+    fragment: &'static str,
+) -> Option<Pipeline> {
     let id = device.registryID();
     PIPELINES.with(|cell| {
         let mut pipelines = cell.borrow_mut();
-        if let Some((_, _, built)) = pipelines
+        if let Some((_, _, _, built)) = pipelines
             .built
             .iter()
-            .find(|(d, f, _)| *d == id && *f == format)
+            .find(|(d, f, name, _)| *d == id && *f == format && *name == fragment)
         {
             return built.clone();
         }
-        let built = build(device, format)
+        let built = build(device, format, fragment)
             .map_err(|error| warn_once(&format!("the effect pipeline did not build: {error}")))
             .ok();
-        pipelines.built.push((id, format, built.clone()));
+        pipelines.built.push((id, format, fragment, built.clone()));
         built
     })
 }
 
-fn build(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat) -> Result<Pipeline, String> {
+fn build(
+    device: &ProtocolObject<dyn MTLDevice>,
+    format: MTLPixelFormat,
+    fragment: &str,
+) -> Result<Pipeline, String> {
     let describe = |error: Retained<objc2_foundation::NSError>| error.to_string();
     let library = device
         .newLibraryWithSource_options_error(
@@ -304,7 +353,7 @@ fn build(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat) -> Resu
             .ok_or_else(|| format!("no function {name} in the effect's library"))
     };
     let vertex = function("vulpine_effect_vertex")?;
-    let fragment = function("vulpine_effect_fragment")?;
+    let fragment = function(fragment)?;
     let descriptor = MTLRenderPipelineDescriptor::new();
     descriptor.setLabel(Some(&NSString::from_str("vulpine_shader_effect")));
     descriptor.setVertexFunction(Some(&vertex));
@@ -373,3 +422,7 @@ pub fn take_frame_gpu_ms() -> Vec<f64> {
         .map(|mut times| std::mem::take(&mut *times))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "shader_effect_tests.rs"]
+mod tests;
