@@ -40,6 +40,37 @@ fn render_div_fixture(cx: &mut gpui::TestAppContext, build: fn() -> gpui::Div) -
     rounded_clip_tests::render_with(cx, build, |scene, size| harness.render(scene, size))
 }
 
+/// vulpine (FOX9-17c52e97): a rounded card with nothing in it but a backdrop blur blurs what is behind it.
+#[gpui::test]
+fn a_rounded_card_holding_only_a_blur_draws_it(cx: &mut gpui::TestAppContext) {
+    use gpui::{ParentElement as _, Styled as _};
+    let (pixels, side) = render_div_fixture(cx, || {
+        gpui::div()
+            .relative()
+            .size(px(64.))
+            .bg(gpui::white())
+            .child(gpui::div().w(px(32.)).h(px(64.)).bg(gpui::black()))
+            .child(
+                gpui::div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .size(px(48.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(gpui::div().size_full().backdrop_blur(px(6.))),
+            )
+    });
+    let at = |x, y| pixel(&pixels, side, x * side / 64, y * side / 64)[0];
+    // Beside the edge between the halves, outside the card and inside it.
+    assert_eq!([at(31, 3), at(33, 3)], [0, 255], "outside the card");
+    let (dark, light) = (at(31, 32), at(33, 32));
+    assert!(
+        dark > 16 && light < 239,
+        "the card shows its blur, not the bare edge: {dark}, {light}"
+    );
+}
+
 #[gpui::test]
 fn rounded_overflow_inside_scroll_tiles_matches_direct_pixels(cx: &mut gpui::TestAppContext) {
     let mut harness = Harness::new().expect("rounded clipping regression requires a Metal device");

@@ -482,14 +482,38 @@ impl Scene {
     /// so `len() == 0` is not equivalent to having no visible primitives.
     /// Transparent input regions are prepared separately from this scene.
     pub fn is_empty(&self) -> bool {
-        self.shadows.is_empty()
-            && self.quads.is_empty()
-            && self.paths.is_empty()
-            && self.underlines.is_empty()
-            && self.monochrome_sprites.is_empty()
-            && self.subpixel_sprites.is_empty()
-            && self.polychrome_sprites.is_empty()
-            && self.surfaces.is_empty()
+        // vulpine (FOX9-17c52e97): every field by name and no `..`, so a new one does not compile until it is said here
+        // whether it draws; two kinds of paint were once left out, and a rounded card holding only those was dropped
+        let Self {
+            shadows,
+            quads,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            gpu_paints,
+            backdrop_blur_rects,
+            // not drawn of themselves; a layer's tiles are drawn by polychrome sprites
+            paint_operations: _,
+            primitive_bounds: _,
+            layer_stack: _,
+            layer_bounds_stack: _,
+            sort_scratch: _,
+            fast_rounded_clip: _,
+            layers: _,
+        } = self;
+        shadows.is_empty()
+            && quads.is_empty()
+            && paths.is_empty()
+            && underlines.is_empty()
+            && monochrome_sprites.is_empty()
+            && subpixel_sprites.is_empty()
+            && polychrome_sprites.is_empty()
+            && surfaces.is_empty()
+            && gpu_paints.is_empty()
+            && backdrop_blur_rects.is_empty()
     }
 
     /// Replays a range as a self-contained scene, restoring any layers that
@@ -1976,6 +2000,20 @@ pub(crate) mod tests {
         let mut scene = Scene::default();
         let bounds = square(100.);
         scene.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            ..Default::default()
+        });
+
+        assert!(!scene.is_empty());
+    }
+
+    /// vulpine (FOX9-17c52e97)
+    #[test]
+    fn a_backdrop_blur_alone_makes_a_scene_non_empty() {
+        let mut scene = Scene::default();
+        let bounds = square(100.);
+        scene.insert_primitive(crate::BackdropBlurRect {
             bounds,
             content_mask: ContentMask { bounds },
             ..Default::default()

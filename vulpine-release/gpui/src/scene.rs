@@ -42,7 +42,7 @@ impl From<bool> for PaddedBool32 {
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     pub(crate) primitive_bounds: BoundsTree<ScaledPixels>,
-    layer_stack: Vec<DrawOrder>,
+    pub(crate) layer_stack: Vec<DrawOrder>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<Path<ScaledPixels>>,
@@ -57,7 +57,7 @@ pub struct Scene {
     pub backdrop_blur_rects: Vec<BackdropBlurRect>,
     /// vulpine (FOX9-a010dd): the bounds of each open layer, beside `layer_stack`'s orders, so a backdrop blur
     /// painted inside a layer can give what the layer paints after it an order above the blur.
-    layer_bounds_stack: Vec<Bounds<ScaledPixels>>,
+    pub(crate) layer_bounds_stack: Vec<Bounds<ScaledPixels>>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub layers: crate::fast::layers::scene::SceneLayers,
