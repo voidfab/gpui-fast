@@ -728,6 +728,46 @@ fn draft_is_the_wash_while_the_pen_is_up() -> Result<()> {
     Ok(())
 }
 
+/// A weighing that the GPU failed at says nothing of what the drawing costs, so there is no drawing: the wash stays and no
+/// frame is asked for, until the pen is lifted and let go again.
+#[test]
+fn draft_whose_weighing_failed_keeps_the_wash() -> Result<()> {
+    let picture = &pictures()?[0];
+    let size = picture.size;
+    STRIP.set(Some(2_000_000));
+    for row in [0, size.1.div_ceil(16) - 1] {
+        let renderer = MetalRenderer::new_headless(Default::default())?;
+        let look = draft(size, DRAWN[0].1, PEN);
+        let began = Instant::now();
+        while !renderer.drafts.borrow().unweigh(row) {
+            frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            anyhow::ensure!(began.elapsed().as_secs() < 20, "never weighed");
+        }
+        // (a strip may have gone out just before)
+        frame(&renderer, size, &mut picture.page.clone(), &look)?;
+        for turn in 0..60 {
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            assert_eq!(
+                picture.over(&picture.wash, &drawn),
+                Some(0),
+                "row {row}, {turn}"
+            );
+        }
+        assert_eq!(renderer.drafts.borrow().wants(), DraftWants::Nothing);
+        // and the next one is drawn
+        let lifted = draft(size, DRAWN[0].1, UP);
+        frame(&renderer, size, &mut picture.page.clone(), &lifted)?;
+        let let_go = Instant::now();
+        let mut rows = 0;
+        while rows < size.1 {
+            let (drawn, _) = frame(&renderer, size, &mut picture.page.clone(), &look)?;
+            rows = picture.over(&picture.wash, &drawn).context("torn")?;
+            anyhow::ensure!(let_go.elapsed().as_secs() < 20, "no end");
+        }
+    }
+    Ok(())
+}
+
 /// A resize in the middle of a drawing: the new size starts with its wash, and none of the old drawing shows.
 #[test]
 fn draft_never_shows_a_drawing_of_the_old_size() -> Result<()> {

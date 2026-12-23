@@ -347,6 +347,19 @@ impl Desks {
         self.begun
     }
 
+    /// As after a GPU that failed at the weighing: row `row` of the drawing under way weighs nothing. Whether it was weighed.
+    #[cfg(test)]
+    pub(super) fn unweigh(&self, row: usize) -> bool {
+        let plates = self.desks.iter().filter_map(|desk| desk.next.as_ref());
+        let mut works = plates.filter_map(|plate| plate.work.as_ref());
+        works.any(|work| {
+            lock(&work.rows)
+                .as_mut()
+                .map(|rows| rows[row] = 0)
+                .is_some()
+        })
+    }
+
     /// What this renderer's groups want (the tests' own renderers run beside each other).
     #[cfg(test)]
     pub(super) fn wants(&self) -> DraftWants {
@@ -678,6 +691,11 @@ impl Plate {
         let Some(rows) = lock(&work.rows).clone() else {
             return Ok(());
         };
+        // A row of tiles always weighs something: the GPU failed at the weighing, and all of the drawing would be one strip.
+        anyhow::ensure!(
+            !rows.contains(&0),
+            "the draft look's drawing was not weighed"
+        );
         let weight = work.turns(
             &commands, pipelines, &self.luma, &self.ink, &self.rule, size, &rows, pace,
         )?;
