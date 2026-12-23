@@ -58,13 +58,23 @@ pub(crate) const MAGIC: f32 = -4093.0;
 /// Slots of four values each.
 pub(crate) const SLOTS: usize = 4;
 
-const SOURCE: &str = concat!(
-    include_str!("shader_effect.metal"),
-    include_str!("shader_effect_draft.metal")
-);
+const SOURCE: &str = include_str!("shader_effect.metal");
 
-/// The kind the draft look has: its own fragment function, and its own reading of the values.
+#[path = "shader_effect_draft.rs"]
+mod draft;
+
+/// The kind the draft look has: its own passes and shader library, and its own reading of the values.
 const DRAFT: u32 = 4;
+
+/// The shader source a kind is built from. The draft look's is apart, so the other looks neither pay for building it nor
+/// fall with it.
+fn source_of(kind: u32) -> &'static str {
+    #[cfg(test)]
+    if kind == DRAFT && tests::draft_is_broken() {
+        return "this is no shader";
+    }
+    if kind == DRAFT { draft::SOURCE } else { SOURCE }
+}
 
 /// The uniforms the shader reads (`VulpineEffect` in shader_effect.metal).
 #[repr(C)]
@@ -144,15 +154,6 @@ impl Effect {
         (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
     }
 
-    /// The fragment function that draws this kind.
-    fn fragment(&self) -> &'static str {
-        if self.kind() == DRAFT {
-            "vulpine_draft_fragment"
-        } else {
-            "vulpine_effect_fragment"
-        }
-    }
-
     fn uniforms(
         &self,
         region: (usize, usize, usize, usize),
@@ -179,7 +180,7 @@ impl Effect {
             pad: [0.0; 2],
         };
         if self.kind() == DRAFT {
-            // The bounds are the shader's: its fixed arrays are as long as the greatest reach.
+            // The bounds are the shader's: the rim around its filters holds the greatest reach.
             // `max` then `min` also turns a NaN into the least (`clamp` would keep it).
             let whole = |v: f32, most: f32, least: f32| (v * most).round().max(least).min(most);
             uniforms.look = [
@@ -221,13 +222,18 @@ impl Effect {
             return Ok(encoder);
         };
         let format = texture.pixelFormat();
-        let Some(pipeline) = pipeline(&renderer.device, format, self.fragment()) else {
+        let Some(pipeline) = pipeline(&renderer.device, format, self.kind() == DRAFT) else {
             return Ok(encoder);
         };
         let (x, y, width, height) = region;
         // A level for every halving down to one texel: the ASCII pass samples
-        // a cell's average at the level whose texels span one cell.
-        let levels = (usize::BITS - width.max(height).leading_zeros()) as usize;
+        // a cell's average at the level whose texels span one cell. The draft
+        // look reads whole pixels only.
+        let levels = if self.kind() == DRAFT {
+            1
+        } else {
+            (usize::BITS - width.max(height).leading_zeros()) as usize
+        };
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: the region is non-empty and inside the target, so its size
         // and the level count it implies are valid for a 2D texture.
@@ -279,9 +285,25 @@ impl Effect {
         }
         blit.endEncoding();
 
+        let uniforms = self.uniforms(region, viewport);
+        let maps = if self.kind() == DRAFT {
+            draft::encode(
+                &renderer.device,
+                commands,
+                &copy,
+                &uniforms,
+                (width, height),
+            )
+            .inspect_err(|error| warn_once(&error.to_string()))
+            .unwrap_or_default()
+        } else {
+            None
+        };
         let encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
         rebind(&encoder);
-        let uniforms = self.uniforms(region, viewport);
+        if self.kind() == DRAFT && maps.is_none() {
+            return Ok(encoder);
+        }
         let size = std::mem::size_of::<Uniforms>();
         let bytes = NonNull::from(&uniforms).cast();
         encoder.setRenderPipelineState(&pipeline);
@@ -292,19 +314,22 @@ impl Effect {
             encoder.setVertexBytes_length_atIndex(bytes, size, 0);
             encoder.setFragmentBytes_length_atIndex(bytes, size, 0);
             encoder.setFragmentTexture_atIndex(Some(&copy), 0);
+            for (index, map) in maps.iter().flatten().enumerate() {
+                encoder.setFragmentTexture_atIndex(Some(map), index + 1);
+            }
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
         }
         Ok(encoder)
     }
 }
 
-/// The pass's pipeline, built once per device, pixel format and fragment function from source
+/// The pass's pipeline, built once per device, pixel format and library from source
 /// (the published shader library is left as it is).
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 #[derive(Default)]
 struct Pipelines {
-    built: Vec<(u64, MTLPixelFormat, &'static str, Option<Pipeline>)>,
+    built: Vec<(u64, MTLPixelFormat, bool, Option<Pipeline>)>,
 }
 
 thread_local! {
@@ -314,7 +339,7 @@ thread_local! {
 fn pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     format: MTLPixelFormat,
-    fragment: &'static str,
+    draft: bool,
 ) -> Option<Pipeline> {
     let id = device.registryID();
     PIPELINES.with(|cell| {
@@ -322,14 +347,14 @@ fn pipeline(
         if let Some((_, _, _, built)) = pipelines
             .built
             .iter()
-            .find(|(d, f, name, _)| *d == id && *f == format && *name == fragment)
+            .find(|(d, f, of_draft, _)| *d == id && *f == format && *of_draft == draft)
         {
             return built.clone();
         }
-        let built = build(device, format, fragment)
+        let built = build(device, format, draft)
             .map_err(|error| warn_once(&format!("the effect pipeline did not build: {error}")))
             .ok();
-        pipelines.built.push((id, format, fragment, built.clone()));
+        pipelines.built.push((id, format, draft, built.clone()));
         built
     })
 }
@@ -337,12 +362,12 @@ fn pipeline(
 fn build(
     device: &ProtocolObject<dyn MTLDevice>,
     format: MTLPixelFormat,
-    fragment: &str,
+    draft: bool,
 ) -> Result<Pipeline, String> {
     let describe = |error: Retained<objc2_foundation::NSError>| error.to_string();
     let library = device
         .newLibraryWithSource_options_error(
-            &NSString::from_str(SOURCE),
+            &NSString::from_str(source_of(if draft { DRAFT } else { 0 })),
             Some(&MTLCompileOptions::new()),
         )
         .map_err(describe)?;
@@ -352,7 +377,11 @@ fn build(
             .ok_or_else(|| format!("no function {name} in the effect's library"))
     };
     let vertex = function("vulpine_effect_vertex")?;
-    let fragment = function(fragment)?;
+    let fragment = function(if draft {
+        "vulpine_draft_fragment"
+    } else {
+        "vulpine_effect_fragment"
+    })?;
     let descriptor = MTLRenderPipelineDescriptor::new();
     descriptor.setLabel(Some(&NSString::from_str("vulpine_shader_effect")));
     descriptor.setVertexFunction(Some(&vertex));
@@ -397,16 +426,18 @@ pub(crate) fn time_frame(commands: &ProtocolObject<dyn MTLCommandBuffer>) {
     if !timing() {
         return;
     }
-    let block = RcBlock::new(|buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-        // SAFETY: Metal hands its completion handlers the command buffer that completed; both are plain
-        // CFTimeInterval reads of it.
-        let buffer = unsafe { buffer.as_ref() };
-        let start: f64 = unsafe { msg_send![buffer, GPUStartTime] };
-        let end: f64 = unsafe { msg_send![buffer, GPUEndTime] };
-        if let Ok(mut times) = GPU_MS.lock() {
-            times.push((end - start) * 1000.0);
-        }
-    });
+    let block = RcBlock::new(
+        |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal hands its completion handlers the command buffer that completed; both are plain
+            // CFTimeInterval reads of it.
+            let buffer = unsafe { buffer.as_ref() };
+            let start: f64 = unsafe { msg_send![buffer, GPUStartTime] };
+            let end: f64 = unsafe { msg_send![buffer, GPUEndTime] };
+            if let Ok(mut times) = GPU_MS.lock() {
+                times.push((end - start) * 1000.0);
+            }
+        },
+    );
     // SAFETY: Metal copies the live block and invokes it once after the frame completes, as upstream's
     // `render_frame` handler is; it only reads the buffer and locks GPU_MS.
     unsafe {
