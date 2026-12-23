@@ -1983,6 +1983,20 @@ pub(crate) mod tests {
         assert!(!scene.is_empty());
     }
 
+    /// vulpine (FOX9-17c52e97)
+    #[test]
+    fn a_backdrop_blur_alone_makes_a_scene_non_empty() {
+        let mut scene = Scene::default();
+        let bounds = square(100.);
+        scene.insert_primitive(crate::BackdropBlurRect {
+            bounds,
+            content_mask: ContentMask { bounds },
+            ..Default::default()
+        });
+
+        assert!(!scene.is_empty());
+    }
+
     #[test]
     fn replay_preserves_scene_emptiness() {
         let mut source = Scene::default();

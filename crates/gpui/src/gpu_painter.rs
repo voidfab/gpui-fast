@@ -457,6 +457,60 @@ mod tests {
         );
     }
 
+    /// vulpine (FOX9-17c52e97): a rounded card is drawn whatever kind of paint it holds, one alone included.
+    #[test]
+    fn a_rounded_card_holding_one_paint_of_any_kind_is_drawn() {
+        use crate::fast::rounded_clip::{ClipOperation, Shape, record};
+        use crate::scene::Primitive;
+        use crate::{BackdropBlurRect, Corners};
+
+        let bounds = square(0.0, 0.0, 100.0);
+        let content_mask = ContentMask { bounds };
+        let (handle, _registration, _) = recording();
+        let quad = Quad {
+            bounds,
+            content_mask,
+            ..Default::default()
+        };
+        let blur = BackdropBlurRect {
+            bounds,
+            content_mask,
+            ..Default::default()
+        };
+        let holds: [(&str, Primitive); 3] = [
+            ("a quad", quad.into()),
+            ("a GPU paint", surface(handle, bounds, 1).into()),
+            ("a backdrop blur", blur.into()),
+        ];
+        let radius = size(ScaledPixels(8.0), ScaledPixels(8.0));
+        let mut dropped = Vec::new();
+        for (name, primitive) in holds {
+            let mut scene = Scene::default();
+            record(
+                &mut scene,
+                ClipOperation::Begin(Shape {
+                    bounds,
+                    radii: Corners {
+                        top_left: radius,
+                        top_right: radius,
+                        bottom_right: radius,
+                        bottom_left: radius,
+                    },
+                }),
+            );
+            scene.insert_primitive(primitive);
+            record(&mut scene, ClipOperation::End);
+            scene.finish();
+            if scene.is_empty() || scene.batches().count() != 1 {
+                dropped.push(name);
+            }
+        }
+        assert!(
+            dropped.is_empty(),
+            "a card holding only this is not drawn: {dropped:?}"
+        );
+    }
+
     #[test]
     fn a_replayed_scene_keeps_the_painter_and_its_snapshot_alive() {
         let (handle, registration, reasons) = recording();
