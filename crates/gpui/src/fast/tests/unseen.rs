@@ -248,8 +248,18 @@ struct Found {
 }
 
 fn found(cx: &mut TestAppContext, handle: WindowHandle<Page>) -> Found {
+    found_after(cx, handle, |_, _| ())
+}
+
+/// As [`found`], in the frame `act` asks for.
+fn found_after(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Page>,
+    act: impl FnOnce(&mut Window, &mut App),
+) -> Found {
     let page = handle.root(cx).unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
+        act(window, cx);
         window.draw(cx).clear(cx);
         let focus = page.read(cx).focus.clone();
         let mut labels = Vec::new();
@@ -478,6 +488,77 @@ fn views_drawn_again_are_as_unseen_as_they_were(cx: &mut TestAppContext) {
             cx.update(|cx| inner.update(cx, |_, cx| cx.notify()));
             assert_eq!(found(cx, window), want(how), "{what}: built on its own");
             assert_eq!(builds.get(), had + 1, "{what}: built");
+        }
+    }
+}
+
+/// A scroll container drawn from its layer is as unseen as when the layer was
+/// painted.
+#[crate::test]
+fn a_layer_is_not_composited_from_seen_to_unseen(cx: &mut TestAppContext) {
+    if !crate::fast::layers::COMPILED {
+        return;
+    }
+    let scroll = crate::ScrollHandle::new();
+    let window = open(cx, How::Seen, {
+        let scroll = scroll.clone();
+        move |focus| {
+            div()
+                .id("scroller")
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .w(px(200.))
+                .h(px(100.))
+                .bg(crate::white())
+                .child(button("middle", focus))
+                .children(
+                    (0..40u32).map(|row| div().h(px(20.)).bg(crate::rgb(0x100000 + row * 0x10))),
+                )
+                .into_any_element()
+        }
+    });
+    for a11y in [false, true] {
+        cx.update_window(window.into(), |_, window, _| {
+            window.set_scroll_layers(true);
+            window.set_a11y_active_for_tests(a11y)
+        })
+        .unwrap();
+        for how in [How::Seen, How::Unseen, How::Seen] {
+            window
+                .update(cx, |page, _, cx| {
+                    page.how = how;
+                    cx.notify();
+                })
+                .unwrap();
+            for step in 0..20 {
+                let mut want = if how == How::Seen { all() } else { outer() };
+                if !a11y {
+                    want.labels.clear();
+                }
+                let found = found_after(cx, window, |window, cx| {
+                    if step == 0 {
+                        return;
+                    }
+                    let dy = if step < 10 { -7.5 } else { 7. };
+                    window.dispatch_event(
+                        crate::PlatformInput::Scroll(crate::ScrollEvent {
+                            position: crate::point(px(50.), px(90.)),
+                            delta: crate::ScrollDelta::Pixels(crate::point(px(0.), px(dy))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+                assert_eq!(found, want, "accessibility {a11y}, step {step}");
+            }
+            let layered = cx
+                .update_window(window.into(), |_, window, _| {
+                    let mut layers = window.fast_layers.layers.values();
+                    layers.any(|layer| layer.record.is_some())
+                        && window.layout_stats().layer_frames_composited > 0
+                })
+                .unwrap();
+            assert!(layered, "the container has a layer");
         }
     }
 }

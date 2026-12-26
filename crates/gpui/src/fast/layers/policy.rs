@@ -149,6 +149,7 @@ struct LayerContext {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    unseen: bool,
     rem_size: Pixels,
     scale_factor: f32,
 }
@@ -162,6 +163,7 @@ impl LayerContext {
             content_mask: window.content_mask(),
             text_style: window.text_style(),
             opacity: window.element_opacity,
+            unseen: crate::fast::unseen::is(window),
             rem_size: window.rem_size(),
             scale_factor: window.scale_factor(),
         }

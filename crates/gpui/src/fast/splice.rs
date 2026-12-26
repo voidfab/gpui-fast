@@ -257,6 +257,7 @@ struct Inherited {
     element_offset_stack: Vec<Point<Pixels>>,
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     element_opacity: f32,
+    unseen: bool,
 }
 
 impl Window {
@@ -266,8 +267,7 @@ impl Window {
         &mut self,
         id: &GlobalElementId,
         rebuild: &Rebuild,
-        content_mask: ContentMask<Pixels>,
-        opacity: f32,
+        context: &crate::fast::retained::RetainedContext,
     ) -> Inherited {
         let parent_ids = &id.ids[..id.ids.len() - 1];
         Inherited {
@@ -282,7 +282,10 @@ impl Window {
                 &mut self.text_style_stack,
                 rebuild.text_style_stack.clone(),
             ),
-            content_mask_stack: mem::replace(&mut self.content_mask_stack, vec![content_mask]),
+            content_mask_stack: mem::replace(
+                &mut self.content_mask_stack,
+                vec![context.content_mask],
+            ),
             element_offset_stack: mem::replace(
                 &mut self.element_offset_stack,
                 vec![rebuild.element_offset],
@@ -291,7 +294,8 @@ impl Window {
                 &mut self.rem_size_override_stack,
                 SmallVec::from_slice(&[rebuild.rem_size]),
             ),
-            element_opacity: mem::replace(&mut self.element_opacity, opacity),
+            element_opacity: mem::replace(&mut self.element_opacity, context.opacity),
+            unseen: crate::fast::unseen::set(self, context.unseen),
         }
     }
 
@@ -302,6 +306,7 @@ impl Window {
         self.element_offset_stack = inherited.element_offset_stack;
         self.rem_size_override_stack = inherited.rem_size_override_stack;
         self.element_opacity = inherited.element_opacity;
+        crate::fast::unseen::set(self, inherited.unseen);
     }
 
     /// Lays out the view `id`, dirty only because views nested in it are, as
@@ -647,7 +652,7 @@ impl Window {
         let recording = self.record_claimed_layout_keys();
         let element_states_start = self.next_frame.accessed_element_states.len();
         let dependency_recording = cx.begin_recording_dependencies();
-        let inherited = self.enter_gap(&global_id, &rebuild, context.content_mask, context.opacity);
+        let inherited = self.enter_gap(&global_id, &rebuild, &context);
         // Named for the view's type, as where it was first drawn (see [`rebuildable`]),
         // so the profiler's view timings do not call every view built again on its own
         // `AnyView`.
@@ -836,8 +841,7 @@ impl Window {
             let copied_node = parent
                 .and_then(|parent| dispatch.copied(parent))
                 .filter(|&node| self.next_frame.dispatch_tree.active_node_id() == Some(node));
-            let inherited =
-                self.enter_gap(&gap_id, &rebuild, context.content_mask, context.opacity);
+            let inherited = self.enter_gap(&gap_id, &rebuild, &context);
             // What its element's prepaint does, inside the view around it.
             let bounds = gap
                 .bounds
@@ -983,6 +987,7 @@ impl Window {
                 paint_range: deferred_draw.paint_range.clone(),
                 accessed_entities: deferred_draw.accessed_entities.clone(),
                 enclosing_retained: EnclosingRetained::default(),
+                fast_unseen: deferred_draw.fast_unseen,
             });
         }
         removed_states
@@ -1064,8 +1069,7 @@ impl Window {
 
             segments.push((cursor.clone(), self.paint_index()));
             self.reuse_paint(cursor.clone()..gap_range.start.clone());
-            let inherited =
-                self.enter_gap(&gap_id, &rebuild, context.content_mask, context.opacity);
+            let inherited = self.enter_gap(&gap_id, &rebuild, &context);
             // What its element's paint does, inside the view around it.
             let element_id = gap.element_id();
             if let Some((node, prepaint)) = gap.prepainted.as_mut() {
