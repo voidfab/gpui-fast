@@ -209,7 +209,7 @@ impl MetalAtlasTextures {
             allocator: etagere::BucketedAtlasAllocator::new(size_to_etagere(size)),
             metal_texture,
             live_atlas_keys: 0,
-            fast_given: None::<crate::fast::given_images::Held>,
+            _fast_given: None::<crate::fast::given_images::Held>,
         };
 
         Ok(texture_list.textures[index].insert(atlas_texture))
@@ -230,7 +230,7 @@ pub(crate) struct MetalAtlasTexture {
     pub(crate) allocator: BucketedAtlasAllocator,
     pub(crate) metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     pub(crate) live_atlas_keys: u32,
-    pub(crate) fast_given: Option<crate::fast::given_images::Held>,
+    pub(crate) _fast_given: Option<crate::fast::given_images::Held>,
 }
 
 impl MetalAtlasTexture {

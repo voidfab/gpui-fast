@@ -42,6 +42,13 @@ pub(crate) type Held = Arc<Texture>;
 
 pub(crate) struct Texture(Retained<ProtocolObject<dyn MTLTexture>>);
 
+#[cfg(test)]
+impl Drop for Texture {
+    fn drop(&mut self) {
+        tests::texture_goes();
+    }
+}
+
 // SAFETY: Metal's objects may be used from any thread; objc2-metal leaves a texture unmarked because its contents may be
 // written from two at once. This one's are written before it is put here and never again.
 unsafe impl Send for Texture {}
@@ -74,6 +81,18 @@ impl Given {
 
 static GIVEN: Mutex<Vec<Given>> = Mutex::new(Vec::new());
 
+/// Does `work` on what is given once what `keeps` turns down is out. A window's frame may come for the lock at any time, so
+/// a texture that goes, some megabytes the driver takes back, goes after the lock is let go.
+fn with<T>(keeps: impl Fn(&Given) -> bool, work: impl FnOnce(&mut Vec<Given>) -> T) -> T {
+    let _gone: Vec<Given>;
+    let mut given = GIVEN.lock();
+    #[cfg(test)]
+    let _held = tests::LockHeld::enter();
+    // declared before the lock, so dropped after it
+    _gone = given.extract_if(.., |g| !keeps(g)).collect();
+    work(&mut given)
+}
+
 /// Puts the pixels of `image` on the GPU now, from whichever thread this is, so that no window's frame has to: each window
 /// that draws it from here on takes the one texture. A picture less than 1024 pixels wide or high is left as it is.
 pub fn give(image: &Arc<RenderImage>) {
@@ -94,34 +113,35 @@ pub fn give(image: &Arc<RenderImage>) {
         let Some(texture) = uploaded(&device, image, frame_index) else {
             continue;
         };
-        GIVEN.lock().push(Given {
+        let texture = Given {
             of: Arc::downgrade(image),
             key,
             device: id,
             kept: Kept::Here(Arc::new(texture)),
-        });
+        };
+        with(Given::is_there, |given| given.push(texture));
     }
 }
 
 fn is_given(key: &RenderImageParams, device: u64) -> bool {
-    let mut given = GIVEN.lock();
-    given.retain(Given::is_there);
-    given.iter().any(|g| g.device == device && g.key == *key)
+    with(Given::is_there, |given| {
+        given.iter().any(|g| g.device == device && g.key == *key)
+    })
 }
 
 /// The texture for a window, which holds it from here on.
 fn take(key: &RenderImageParams, device: u64) -> Option<Held> {
-    let mut given = GIVEN.lock();
-    given.retain(Given::is_there);
-    let found = given
-        .iter_mut()
-        .find(|g| g.device == device && g.key == *key)?;
-    let texture = match &found.kept {
-        Kept::Here(texture) => texture.clone(),
-        Kept::ByWindows(texture) => texture.upgrade()?,
-    };
-    found.kept = Kept::ByWindows(Arc::downgrade(&texture));
-    Some(texture)
+    with(Given::is_there, |given| {
+        let found = given
+            .iter_mut()
+            .find(|g| g.device == device && g.key == *key)?;
+        let texture = match &found.kept {
+            Kept::Here(texture) => texture.clone(),
+            Kept::ByWindows(texture) => texture.upgrade()?,
+        };
+        found.kept = Kept::ByWindows(Arc::downgrade(&texture));
+        Some(texture)
+    })
 }
 
 /// A frame of `image` in a texture of its size, as an atlas would make it.
@@ -135,6 +155,8 @@ fn uploaded(
     if !sides.iter().all(|side| SIDES.contains(side)) {
         return None;
     }
+    #[cfg(test)]
+    tests::uploading();
     let [width, height] = sides.map(|side| side as usize);
     let bytes = image.as_bytes(frame_index)?;
     if bytes.len() < width * height * 4 {
@@ -212,7 +234,7 @@ pub(crate) fn insert(atlas: &mut MetalAtlasTextures) -> Option<AtlasTile> {
         allocator: etagere::BucketedAtlasAllocator::new(size_to_etagere(size)),
         metal_texture: held.0.clone(),
         live_atlas_keys: 0,
-        fast_given: Some(held),
+        _fast_given: Some(held),
     });
     let tile = texture.allocate(size);
     debug_assert!(tile.is_some(), "an empty texture has room for its own size");
@@ -222,7 +244,7 @@ pub(crate) fn insert(atlas: &mut MetalAtlasTextures) -> Option<AtlasTile> {
 /// A window dropped the picture: the windows that have it keep it, and one that comes after uploads it itself.
 pub(crate) fn forget(key: &AtlasKey) {
     if let AtlasKey::Image(image) = key {
-        GIVEN.lock().retain(|g| g.key != *image);
+        with(|g| g.key != *image, |_| ());
     }
 }
 

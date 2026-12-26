@@ -1,7 +1,10 @@
 //! Two windows' renderers, each with its own atlas, and a picture put on the GPU from another thread.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
@@ -13,6 +16,42 @@ use objc2_metal::MTLTexture;
 
 use super::{GIVEN, Kept, give};
 use crate::metal_renderer::MetalRenderer;
+
+thread_local! {
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    /// Textures that went on this thread: in all, and while it held the lock.
+    static WENT: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    /// The next picture this thread puts there: says it is about to, and waits to go on.
+    static STOPS: Cell<Option<(Sender<()>, Receiver<()>)>> = const { Cell::new(None) };
+}
+
+/// This thread has the lock on what is given.
+pub(super) struct LockHeld;
+
+impl LockHeld {
+    pub(super) fn enter() -> LockHeld {
+        LOCKED.set(true);
+        LockHeld
+    }
+}
+
+impl Drop for LockHeld {
+    fn drop(&mut self) {
+        LOCKED.set(false);
+    }
+}
+
+pub(super) fn texture_goes() {
+    let [all, locked] = WENT.get();
+    WENT.set([all + 1, locked + usize::from(LOCKED.get())]);
+}
+
+pub(super) fn uploading() {
+    if let Some((reached, go)) = STOPS.take() {
+        reached.send(()).expect("the test waits");
+        let _ = go.recv();
+    }
+}
 
 const SIDES: [u32; 2] = [1100, 1030];
 
@@ -193,4 +232,57 @@ fn a_small_picture_is_left_and_a_dead_one_let_go() -> Result<()> {
     give(&small);
     assert!(!GIVEN.lock().iter().any(|g| g.key == dead));
     Ok(())
+}
+
+/// A texture goes after the lock is let go: a window that draws its first picture meanwhile does not wait for the driver.
+#[test]
+fn no_texture_goes_while_the_lock_is_held() -> Result<()> {
+    WENT.set([0; 2]);
+    // the app lets go of one nobody drew, and the next give finds it
+    let image = picture(SIDES);
+    give(&image);
+    let dead = key(&image);
+    drop(image);
+    give(&picture([64, 64]));
+    give(&picture(SIDES));
+    // a window drops one no window has taken
+    let image = picture(SIDES);
+    give(&image);
+    let window = MetalRenderer::new_headless(Default::default())?;
+    window.sprite_atlas().remove(&AtlasKey::Image(key(&image)));
+    assert!(!given_now(&image));
+    assert!(!GIVEN.lock().iter().any(|g| g.key == dead));
+    let [all, locked] = WENT.get();
+    assert!(all >= 1, "none went on this thread");
+    assert_eq!(locked, 0, "of {all}");
+    Ok(())
+}
+
+/// While another thread is in the middle of giving a picture, a window draws that one and any other, and never waits.
+#[test]
+fn a_window_does_not_wait_for_a_picture_being_given() {
+    let image = picture(SIDES);
+    let ((reached, stopped), (go, goes)) = (channel(), channel());
+    let giving = image.clone();
+    let gives = std::thread::spawn(move || {
+        STOPS.set(Some((reached, goes)));
+        give(&giving);
+    });
+    stopped.recv().expect("it began");
+    let (done, drawn_there) = channel();
+    std::thread::spawn(move || {
+        let both = || -> Result<[bool; 2]> {
+            let window = MetalRenderer::new_headless(Default::default())?;
+            let other = picture(SIDES);
+            let uploaded = [drawn(&window, &image)?.1, drawn(&window, &other)?.1];
+            window.sprite_atlas().remove(&AtlasKey::Image(key(&other)));
+            Ok(uploaded)
+        };
+        let _ = done.send(both());
+    });
+    let uploaded = drawn_there.recv_timeout(Duration::from_secs(30));
+    let uploaded = uploaded.expect("the window waits for the other thread");
+    assert_eq!(uploaded.expect("drawn"), [true; 2]);
+    go.send(()).expect("it stands there still");
+    gives.join().expect("given");
 }
