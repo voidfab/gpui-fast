@@ -492,73 +492,93 @@ fn views_drawn_again_are_as_unseen_as_they_were(cx: &mut TestAppContext) {
     }
 }
 
-/// A scroll container drawn from its layer is as unseen as when the layer was
-/// painted.
+/// A view scrolling a button and rows under it.
+struct Scroller {
+    focus: FocusHandle,
+    scroll: crate::ScrollHandle,
+}
+
+impl Render for Scroller {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("scroller")
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .w(px(200.))
+            .h(px(100.))
+            .bg(crate::white())
+            .child(button("middle", &self.focus))
+            .children((0..40u32).map(|row| div().h(px(20.)).bg(crate::rgb(0x100000 + row * 0x10))))
+    }
+}
+
+/// A scroll container is not drawn from a layer painted while it was seen
+/// once it is unseen, nor the other way round. The view holding it is not
+/// told of the change, so nothing else has the layer painted again.
 #[crate::test]
 fn a_layer_is_not_composited_from_seen_to_unseen(cx: &mut TestAppContext) {
     if !crate::fast::layers::COMPILED {
         return;
     }
-    let scroll = crate::ScrollHandle::new();
-    let window = open(cx, How::Seen, {
-        let scroll = scroll.clone();
-        move |focus| {
-            div()
-                .id("scroller")
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .w(px(200.))
-                .h(px(100.))
-                .bg(crate::white())
-                .child(button("middle", focus))
-                .children(
-                    (0..40u32).map(|row| div().h(px(20.)).bg(crate::rgb(0x100000 + row * 0x10))),
-                )
-                .into_any_element()
-        }
-    });
     for a11y in [false, true] {
-        cx.update_window(window.into(), |_, window, _| {
-            window.set_scroll_layers(true);
-            window.set_a11y_active_for_tests(a11y)
-        })
-        .unwrap();
-        for how in [How::Seen, How::Unseen, How::Seen] {
+        for (from, to) in [(How::Seen, How::Unseen), (How::Unseen, How::Seen)] {
+            let inner = cx.new(|cx| Scroller {
+                focus: cx.focus_handle().tab_stop(true),
+                scroll: crate::ScrollHandle::new(),
+            });
+            let window = open(cx, from, {
+                let inner = inner.clone();
+                move |_| inner.clone().into_any_element()
+            });
             window
                 .update(cx, |page, _, cx| {
-                    page.how = how;
-                    cx.notify();
+                    page.focus[1] = inner.read(cx).focus.clone();
                 })
                 .unwrap();
-            for step in 0..20 {
+            cx.update_window(window.into(), |_, window, _| {
+                window.set_scroll_layers(true);
+                window.set_a11y_active_for_tests(a11y)
+            })
+            .unwrap();
+            found(cx, window);
+            for how in [from, to] {
+                window
+                    .update(cx, |page, _, cx| {
+                        page.how = how;
+                        cx.notify();
+                    })
+                    .unwrap();
                 let mut want = if how == How::Seen { all() } else { outer() };
                 if !a11y {
                     want.labels.clear();
                 }
-                let found = found_after(cx, window, |window, cx| {
-                    if step == 0 {
-                        return;
-                    }
-                    let dy = if step < 10 { -7.5 } else { 7. };
-                    window.dispatch_event(
-                        crate::PlatformInput::Scroll(crate::ScrollEvent {
+                let before = composited(cx, window);
+                for step in 0..8 {
+                    let found = found_after(cx, window, |window, cx| {
+                        let wheel = crate::ScrollEvent {
                             position: crate::point(px(50.), px(90.)),
-                            delta: crate::ScrollDelta::Pixels(crate::point(px(0.), px(dy))),
+                            delta: crate::ScrollDelta::Pixels(crate::point(px(0.), px(-3.))),
                             ..Default::default()
-                        }),
-                        cx,
-                    );
-                });
-                assert_eq!(found, want, "accessibility {a11y}, step {step}");
+                        };
+                        window.dispatch_event(crate::PlatformInput::Scroll(wheel), cx);
+                    });
+                    assert_eq!(found, want, "accessibility {a11y}, step {step}");
+                }
+                assert!(
+                    composited(cx, window) > before,
+                    "accessibility {a11y}: the container is drawn from its layer"
+                );
             }
-            let layered = cx
-                .update_window(window.into(), |_, window, _| {
-                    let mut layers = window.fast_layers.layers.values();
-                    layers.any(|layer| layer.record.is_some())
-                        && window.layout_stats().layer_frames_composited > 0
-                })
-                .unwrap();
-            assert!(layered, "the container has a layer");
         }
     }
+}
+
+/// How many frames of the window drew a scroll container from a layer they
+/// did not paint.
+fn composited(cx: &mut TestAppContext, window: WindowHandle<Page>) -> u64 {
+    cx.update_window(window.into(), |_, window, _| {
+        let stats = window.layout_stats();
+        stats.layer_frames_composited - stats.layer_frames_repainted
+    })
+    .unwrap()
 }
