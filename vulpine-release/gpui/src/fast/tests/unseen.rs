@@ -344,7 +344,6 @@ fn an_unseen_button_is_only_painted() {
             text.drawn.load(Ordering::Relaxed) > 0,
             "its glyphs are drawn"
         );
-        drop(window);
         cx.quit();
     }
 }
