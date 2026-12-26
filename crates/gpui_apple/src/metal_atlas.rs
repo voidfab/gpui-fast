@@ -24,6 +24,7 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
+            fast_given: crate::fast::given_images::Adopting::default(),
         })))
     }
 
@@ -39,11 +40,12 @@ impl MetalAtlas {
     }
 }
 
-struct MetalAtlasTextures {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
+pub(crate) struct MetalAtlasTextures {
+    pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
     supports_shared_storage: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
-    polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    pub(crate) polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    pub(crate) fast_given: crate::fast::given_images::Adopting,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -52,10 +54,15 @@ impl PlatformAtlas for MetalAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        let mut state = self.0.lock();
+        if let Some(tile) = crate::fast::given_images::adopt(&mut state, &key) {
+            return Ok(Some(tile));
+        }
+        state.get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
+        crate::fast::given_images::forget(key);
         self.0.lock().remove(key);
     }
 }
@@ -67,6 +74,9 @@ impl AtlasBackend for MetalAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        if let Some(tile) = crate::fast::given_images::insert(self) {
+            return Ok(tile);
+        }
         let upload = AtlasUpload::new(kind, size, bytes)?;
         let tile = self.allocate(size, kind)?;
         let texture = self
@@ -214,15 +224,15 @@ impl MetalAtlasTextures {
     }
 }
 
-struct MetalAtlasTexture {
-    id: AtlasTextureId,
-    allocator: BucketedAtlasAllocator,
-    metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
-    live_atlas_keys: u32,
+pub(crate) struct MetalAtlasTexture {
+    pub(crate) id: AtlasTextureId,
+    pub(crate) allocator: BucketedAtlasAllocator,
+    pub(crate) metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) live_atlas_keys: u32,
 }
 
 impl MetalAtlasTexture {
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+    pub(crate) fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
         let allocation = self.allocator.allocate(size_to_etagere(size))?;
         let tile = AtlasTile {
             texture_id: self.id,
@@ -326,7 +336,7 @@ impl<'a> AtlasUpload<'a> {
     }
 }
 
-fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
+pub(crate) fn size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
     etagere::Size::new(size.width.into(), size.height.into())
 }
 

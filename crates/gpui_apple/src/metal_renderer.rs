@@ -276,7 +276,7 @@ impl MetalRenderer {
     }
 
     #[cfg(target_os = "macos")]
-    fn create_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
+    pub(crate) fn create_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
         // Prefer low‐power integrated GPUs on Intel Mac. On Apple
         // Silicon, there is only ever one GPU, so this is equivalent to
         // `metal::Device::system_default()`.
@@ -296,7 +296,7 @@ impl MetalRenderer {
     }
 
     #[cfg(target_os = "ios")]
-    fn create_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
+    pub(crate) fn create_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
         Self::system_default_device()
     }
 

@@ -4,7 +4,9 @@
 
 use super::{DraftWants, Effect, MAGIC, SLOTS};
 use crate::fast::rounded_clip::default_mask;
-use crate::metal_renderer::{MetalRenderer, new_command_encoder_for_texture};
+use crate::metal_renderer::{
+    MetalRenderer, NARROW_FORMAT, WIDE_FORMAT, new_command_encoder_for_texture,
+};
 use anyhow::{Context as _, Result};
 use gpui::{
     Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla, Quad, ScaledPixels, Scene, point, size,
@@ -410,8 +412,33 @@ thread_local! {
     static BROKEN: Cell<bool> = const { Cell::new(false) };
     /// Bytes of the maps the draft look made on this thread.
     static MAP_BYTES: Cell<usize> = const { Cell::new(0) };
+    /// Libraries and sets of pipelines this thread made.
+    static MADE: Cell<usize> = const { Cell::new(0) };
     /// A strip's weight on this thread, in place of what the pace allows.
     static STRIP: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub(super) fn count_made() {
+    MADE.set(MADE.get() + 1);
+}
+
+/// HFX55 (FOX9-726417e9): once the shaders were made ready on another thread, a window's first frame with each effect
+/// makes none, in both formats a window has, and draws what it did.
+#[test]
+fn the_first_frame_with_an_effect_made_ready_makes_no_pipeline() -> Result<()> {
+    let ready = std::thread::spawn(super::make_ready);
+    ready.join().expect("made ready");
+    let renderer = MetalRenderer::new_headless(Default::default())?;
+    for format in [NARROW_FORMAT, WIDE_FORMAT] {
+        for draft in [false, true] {
+            assert!(super::pipeline(&renderer.device, format, draft).is_some());
+            assert_eq!(MADE.get(), 0, "{format:?}, draft {draft}");
+        }
+    }
+    hold_card()?;
+    ascii_and_crt_draw_as_they_did_before_draft()?;
+    assert_eq!(MADE.get(), 0);
+    Ok(())
 }
 
 pub(super) fn draft_is_broken() -> bool {
