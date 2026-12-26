@@ -50,6 +50,8 @@ pub(crate) mod text;
 pub(crate) mod text_style;
 pub(crate) mod tracked_entities;
 pub(crate) mod truncation;
+// vulpine (FOX9-f02b62d1): elements painted and not there for anybody.
+pub(crate) mod unseen;
 
 #[cfg(test)]
 mod tests;
