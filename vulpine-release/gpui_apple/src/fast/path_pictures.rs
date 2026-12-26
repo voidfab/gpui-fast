@@ -11,7 +11,10 @@
 //! so a path looks the same whatever is drawn near it and no batch parts the pass. A frame whose paths fill more than
 //! [`MAX_PICTURES`] pictures parts it once for each further round of them.
 //!
-//! A path's place is a whole, even number of pixels from where it is seen: the samples and the 2 x 2 blocks its curves
+//! What is seen of a line's path is mostly empty: a hairline round a page is as large as the page. So a large path is cut
+//! into the runs of [`CELL`]s its triangles reach, each with a place of its own, unless they fill most of its box.
+//!
+//! A place is a whole, even number of pixels from where the path is seen: the samples and the 2 x 2 blocks its curves
 //! take their slopes from are then the same in every place.
 
 use std::{mem, ops::Range, ptr::NonNull};
@@ -24,8 +27,8 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLLibrary, MTLLoadAction,
     MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineState, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage,
+    MTLRenderPipelineState, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use crate::metal_renderer::{
@@ -40,6 +43,10 @@ type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 pub(crate) const MAX_PICTURES: usize = 4;
 /// An added picture is let go after this many frames that did without it.
 const KEPT_FRAMES: u32 = 120;
+/// The side of a cell of the window, px.
+const CELL: i32 = 64;
+/// A path is not cut where its cells hold more than this share of its box.
+const FULL: f32 = 0.75;
 /// How many of a picture's lowest shelves are tried for a path.
 const SHELVES_TRIED: usize = 8;
 
@@ -48,6 +55,7 @@ pub(crate) struct PathPictures {
     draw: Pipeline,
     copy: Pipeline,
     pub(crate) added: Added,
+    cut: Cut,
 }
 
 /// The pictures beside the renderer's own path texture, of its size and format.
@@ -84,6 +92,7 @@ impl PathPictures {
                 format,
             )?,
             added: Added::default(),
+            cut: Cut::default(),
         })
     }
 }
@@ -144,31 +153,48 @@ impl Added {
 struct Vertex {
     xy: Point<ScaledPixels>,
     st: Point<f32>,
-    path: u32,
+    place: u32,
+}
+
+/// `FastPathLook` in path_pictures.metal.
+#[repr(C)]
+struct Look {
+    color: Background,
+    bounds: Bounds<ScaledPixels>,
+    clip: Bounds<ScaledPixels>,
 }
 
 /// `FastPathPlace` in path_pictures.metal.
 #[repr(C)]
 struct Place {
-    color: Background,
-    bounds: Bounds<ScaledPixels>,
-    clip: Bounds<ScaledPixels>,
+    seen: Bounds<ScaledPixels>,
+    pixels: [f32; 4],
     offset: Point<f32>,
+    path: u32,
 }
 
 /// Where a frame's paths are, in drawing order, and what of it is drawn so far.
 #[derive(Default)]
 pub(crate) struct Plan {
-    /// Each path's picture, counted over all rounds.
+    /// Each path's first place, and the end of the last one's.
+    first: Vec<u32>,
+    /// Each place's picture, counted over all rounds.
     picture_of: Vec<u32>,
     /// Each picture's vertices.
     pictures: Vec<Range<usize>>,
-    /// The vertices and the places.
-    written: Option<(InstanceBinding, InstanceBinding)>,
+    written: Option<Written>,
     /// The next path to copy.
     next: usize,
     /// The round whose pictures are drawn.
     round: usize,
+}
+
+/// What a plan wrote for the GPU.
+#[derive(Clone)]
+struct Written {
+    vertices: InstanceBinding,
+    places: InstanceBinding,
+    looks: InstanceBinding,
 }
 
 /// The rows of boxes laid in a picture.
@@ -179,33 +205,65 @@ struct Shelves {
     bottom: i32,
 }
 
-/// The first number from `from` that is odd or even as `like` is.
-fn even_with(from: i32, like: i32) -> i32 {
-    from + ((like - from) & 1)
+/// By what a path of this size is moved. The chip's sums for a long thin triangle hang on where it lies in the chip's
+/// tiles, and could give or take a sample on the seam of two: a large path moves by whole cells, a small one by the 2 px
+/// its samples and derivatives need.
+fn step(w: i32, h: i32) -> i32 {
+    if w.max(h) > CELL { CELL } else { 2 }
+}
+
+/// The first number from `from` that lies whole `step`s from `like`.
+fn in_step(from: i32, like: i32, step: i32) -> i32 {
+    from + (like - from).rem_euclid(step)
+}
+
+/// The part of `clip`, which lies in the pixels `whole`, that lies in `part`, and its pixels.
+fn part_of(
+    clip: Bounds<ScaledPixels>,
+    whole: [i32; 4],
+    part: [i32; 4],
+) -> (Bounds<ScaledPixels>, [i32; 4]) {
+    let corner = |v: [i32; 4]| [v[0], v[1], v[0] + v[2], v[1] + v[3]];
+    let (a, b) = (corner(whole), corner(part));
+    let [x, y, right, bottom] = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    let pixels = bounds(
+        point(ScaledPixels(x as f32), ScaledPixels(y as f32)),
+        size(
+            ScaledPixels((right - x) as f32),
+            ScaledPixels((bottom - y) as f32),
+        ),
+    );
+    (clip.intersect(&pixels), [x, y, right - x, bottom - y])
 }
 
 impl Shelves {
-    /// A place for a box of `[w, h]` seen at `[x, y]` in a picture of `[wide, tall]`.
+    /// A place for a box of `[w, h]` seen at `[x, y]` in a picture of `[wide, tall]`, whole `step`s from there.
     fn place(
         &mut self,
         at: [i32; 2],
         [w, h]: [i32; 2],
         [wide, tall]: [i32; 2],
+        step: i32,
     ) -> Option<[i32; 2]> {
         let tried = self.rows.len().saturating_sub(SHELVES_TRIED);
         for [top, height, filled] in &mut self.rows[tried..] {
-            let (x, y) = (even_with(*filled, at[0]), even_with(*top, at[1]));
+            let (x, y) = (in_step(*filled, at[0], step), in_step(*top, at[1], step));
             if x + w <= wide && y + h <= *top + *height {
                 *filled = x + w;
                 return Some([x, y]);
             }
         }
-        let (x, y) = (even_with(0, at[0]), even_with(self.bottom, at[1]));
+        let (x, y) = (in_step(0, at[0], step), in_step(self.bottom, at[1], step));
         if x + w > wide || y + h > tall {
             return None;
         }
-        // one more, so that a like box a pixel lower fits beside it
-        let height = (y + h + 1).min(tall) - self.bottom;
+        // even, so that the next row starts where an even box does
+        let height = (((y + h - self.bottom) + 1) & !1).min(tall - self.bottom);
         self.rows.push([self.bottom, height, x + w]);
         self.bottom += height;
         Some([x, y])
@@ -235,8 +293,203 @@ fn seen(
     Some((clip, [x, y, right.min(wide) - x, bottom.min(tall) - y]))
 }
 
+/// The rows and columns of cells one path's triangles reach, kept between frames.
+#[derive(Default)]
+struct Cut {
+    /// The first cell row.
+    top: i32,
+    /// Each row's reached cells, a bit each, and the count of runs in the rows above it.
+    rows: Vec<(u128, u32)>,
+    runs: u32,
+    vertices: Vec<Vertex>,
+}
+
+/// Calls `reach` with each cell row a triangle reaches within `[from x, from y, to x, to y]` and its first and last
+/// column there.
+fn cells(
+    corners: [Point<ScaledPixels>; 3],
+    [low_x, low_y, high_x, high_y]: [f32; 4],
+    mut reach: impl FnMut(i32, i32, i32),
+) {
+    // the rasterizer moves a corner by less than this
+    const SLACK: f32 = 1. / 64.;
+    let side = CELL as f32;
+    let [a, b, c] = corners.map(|corner| (corner.x.0, corner.y.0));
+    let span = |(a, b, c): (f32, f32, f32)| (a.min(b).min(c) - SLACK, a.max(b).max(c) + SLACK);
+    let (left, right) = span((a.0, b.0, c.0));
+    let (top, bottom) = span((a.1, b.1, c.1));
+    let (left, right) = (left.max(low_x), right.min(high_x));
+    let (top, bottom) = (top.max(low_y), bottom.min(high_y));
+    // not `>=`: a triangle of no number reaches nothing
+    if !(left < right && top < bottom) {
+        return;
+    }
+    let column = |x: f32| (x / side) as i32;
+    // the far edge itself belongs to the cell before it
+    let last = |x: f32| ((x / side).ceil() as i32 - 1).max(0);
+    let (rows, columns) = (column(top)..=last(bottom), (column(left), last(right)));
+    if rows.start() == rows.end() || columns.0 == columns.1 {
+        for row in rows {
+            reach(row, columns.0, columns.1);
+        }
+        return;
+    }
+    for row in rows {
+        // how far the triangle reaches within this row
+        let (from, to) = (row as f32 * side - SLACK, (row + 1) as f32 * side + SLACK);
+        let (mut least, mut most) = (f32::MAX, f32::MIN);
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let (p, q) = if p.1 <= q.1 { (p, q) } else { (q, p) };
+            if q.1 < from || p.1 > to {
+                continue;
+            }
+            let at = |y: f32| {
+                if q.1 - p.1 < f32::EPSILON {
+                    return p.0;
+                }
+                p.0 + (q.0 - p.0) * ((y - p.1) / (q.1 - p.1)).clamp(0., 1.)
+            };
+            let ends = if q.1 - p.1 < f32::EPSILON {
+                [p.0, q.0]
+            } else {
+                [at(from), at(to)]
+            };
+            least = least.min(ends[0]).min(ends[1]);
+            most = most.max(ends[0]).max(ends[1]);
+        }
+        let (least, most) = (
+            (least - 2. * SLACK).max(left),
+            (most + 2. * SLACK).min(right),
+        );
+        if least < most {
+            reach(row, column(least), last(most));
+        }
+    }
+}
+
+/// The bits `from..=to`.
+fn bits(from: i32, to: i32) -> u128 {
+    (u128::MAX >> (127 - to)) & (u128::MAX << from)
+}
+
+/// The first cell of each run in `row`.
+fn starts(row: u128) -> u128 {
+    row & !(row << 1)
+}
+
+fn corners(triangle: &[gpui::PathVertex<ScaledPixels>]) -> Option<[Point<ScaledPixels>; 3]> {
+    match triangle {
+        [a, b, c] => Some([a.xy_position, b.xy_position, c.xy_position]),
+        _ => None,
+    }
+}
+
+impl Cut {
+    /// Finds the cells `path` reaches in its box `[x, y, w, h]`. Whether it is worth cutting into their runs.
+    fn find(&mut self, path: &Path<ScaledPixels>, [x, y, w, h]: [i32; 4]) -> bool {
+        let area = w as f32 * h as f32;
+        let cell = (CELL * CELL) as f32;
+        if area < 4. * cell || x + w > 128 * CELL {
+            return false;
+        }
+        self.top = y / CELL;
+        self.rows.clear();
+        self.rows
+            .resize(((y + h - 1) / CELL - self.top + 1) as usize, (0, 0));
+        let window = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
+        for triangle in path.vertices.chunks_exact(3) {
+            let Some(corners) = corners(triangle) else {
+                continue;
+            };
+            cells(corners, window, |row, from, to| {
+                self.rows[(row - self.top) as usize].0 |= bits(from, to);
+            });
+        }
+        let (mut reached, mut runs) = (0, 0);
+        for (row, before) in &mut self.rows {
+            *before = runs;
+            runs += starts(*row).count_ones();
+            reached += row.count_ones();
+        }
+        self.runs = runs;
+        reached as f32 * cell < FULL * area
+    }
+
+    /// The boxes of the runs, row by row.
+    fn runs(&self) -> impl Iterator<Item = [i32; 4]> + '_ {
+        self.rows.iter().zip(self.top..).flat_map(|(&(row, _), y)| {
+            let mut left = row;
+            std::iter::from_fn(move || {
+                if left == 0 {
+                    return None;
+                }
+                let from = left.trailing_zeros();
+                let long = (left >> from).trailing_ones();
+                left &= !bits(from as i32, (from + long - 1) as i32);
+                Some([from as i32 * CELL, y * CELL, long as i32 * CELL, CELL])
+            })
+        })
+    }
+
+    /// Appends the triangles of `path` for each run they reach that `wanted` names, its place the run's after `first`.
+    fn write(
+        &mut self,
+        path: &Path<ScaledPixels>,
+        [x, y, w, h]: [i32; 4],
+        first: usize,
+        wanted: impl Fn(u32) -> bool,
+    ) {
+        let window = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
+        let mut vertices = mem::take(&mut self.vertices);
+        for triangle in path.vertices.chunks_exact(3) {
+            let Some(corners) = corners(triangle) else {
+                continue;
+            };
+            cells(corners, window, |row, from, _| {
+                let run = self.run_at(row, from);
+                if wanted(run) {
+                    vertices.extend(triangle.iter().map(|v| Vertex {
+                        xy: v.xy_position,
+                        st: v.st_position,
+                        place: first as u32 + run,
+                    }));
+                }
+            });
+        }
+        self.vertices = vertices;
+    }
+
+    /// The run `row` has at `column`.
+    fn run_at(&self, row: i32, column: i32) -> u32 {
+        let (row, before) = self.rows[(row - self.top) as usize];
+        before + (starts(row) & bits(0, column)).count_ones() - 1
+    }
+}
+
+/// Puts boxes into pictures, the last one open.
+#[derive(Default)]
+struct Pictures {
+    shelves: Shelves,
+    count: usize,
+}
+
+impl Pictures {
+    /// The box's place in the open picture, or in a new one when it does not fit.
+    fn place(&mut self, [x, y, w, h]: [i32; 4], room: [i32; 2], step: i32) -> Option<[i32; 2]> {
+        if self.count > 0
+            && let Some(place) = self.shelves.place([x, y], [w, h], room, step)
+        {
+            return Some(place);
+        }
+        self.shelves = Shelves::default();
+        self.count += 1;
+        // what is seen of a path is never larger than an empty picture
+        self.shelves.place([x, y], [w, h], room, step)
+    }
+}
+
 impl Plan {
-    /// Gives each of `paths`, which are in drawing order, its place, and writes them for the GPU. The caller then draws
+    /// Gives each of `paths`, which are in drawing order, its places, and writes them for the GPU. The caller then draws
     /// the first round ([`Self::draw_ahead`]) before the page's pass.
     pub(crate) fn new(
         renderer: &mut MetalRenderer,
@@ -251,57 +504,76 @@ impl Plan {
         // a window's texture can be of another size than its last resize told
         renderer.update_path_intermediate_textures(viewport)?;
         let room = [viewport.width.0, viewport.height.0];
-        let mut shelves = Shelves::default();
+        let mut pictures = Pictures::default();
+        let mut cut = mem::take(&mut renderer.fast_path_pictures.cut);
+        cut.vertices.clear();
         let mut places = Vec::with_capacity(paths.len());
-        let mut count = 0;
-        for path in paths {
-            let mut place = Place {
-                color: path.color,
-                bounds: path.clipped_bounds(),
-                clip: Bounds::default(),
-                offset: Point::default(),
-            };
-            if let Some((clip, [x, y, w, h])) = seen(path, room) {
-                let mut laid = shelves.place([x, y], [w, h], room);
-                if laid.is_none() || plan.pictures.is_empty() {
-                    if laid.is_none() {
-                        shelves = Shelves::default();
-                        laid = shelves.place([x, y], [w, h], room);
+        plan.first.push(0);
+        for (index, path) in paths.iter().enumerate() {
+            if let Some((clip, whole)) = seen(path, room) {
+                let parted = cut.find(path, whole);
+                let first = places.len();
+                let step = step(whole[2], whole[3]);
+                let mut lay = |part: [i32; 4]| {
+                    let (seen, [x, y, w, h]) = part_of(clip, whole, part);
+                    if let Some([to_x, to_y]) = pictures.place([x, y, w, h], room, step) {
+                        places.push(Place {
+                            seen,
+                            pixels: [x, y, x + w, y + h].map(|v| v as f32),
+                            offset: point((to_x - x) as f32, (to_y - y) as f32),
+                            path: index as u32,
+                        });
+                        plan.picture_of.push(pictures.count as u32 - 1);
                     }
-                    plan.pictures.push(count..count);
+                };
+                if parted {
+                    cut.runs().for_each(&mut lay);
+                } else {
+                    lay(whole);
                 }
-                // what is seen of a path is never larger than an empty picture
-                if let (Some([to_x, to_y]), Some(vertices)) = (laid, plan.pictures.last_mut()) {
-                    place.clip = clip;
-                    place.offset = point((to_x - x) as f32, (to_y - y) as f32);
-                    count += path.vertices.len();
-                    vertices.end = count;
+                // a path's triangles follow one another in every picture it has places in
+                let from = plan
+                    .picture_of
+                    .get(first)
+                    .map_or(pictures.count, |&at| at as usize);
+                for picture in from..pictures.count {
+                    while plan.pictures.len() <= picture {
+                        let at = cut.vertices.len();
+                        plan.pictures.push(at..at);
+                    }
+                    if parted {
+                        let in_picture = &plan.picture_of[first..];
+                        cut.write(path, whole, first, |run| {
+                            in_picture[run as usize] as usize == picture
+                        });
+                    } else {
+                        cut.vertices.extend(path.vertices.iter().map(|v| Vertex {
+                            xy: v.xy_position,
+                            st: v.st_position,
+                            place: first as u32,
+                        }));
+                    }
+                    plan.pictures[picture].end = cut.vertices.len();
                 }
             }
-            plan.picture_of
-                .push(plan.pictures.len().saturating_sub(1) as u32);
-            places.push(place);
+            plan.first.push(places.len() as u32);
         }
-        if plan.pictures.is_empty() {
-            return Ok(plan);
-        }
-        let vertices = paths
-            .iter()
-            .zip(&places)
-            .enumerate()
-            .filter(|(_, (_, place))| place.clip.size.width.0 > 0.)
-            .flat_map(|(index, (path, _))| {
-                path.vertices.iter().map(move |v| Vertex {
-                    xy: v.xy_position,
-                    st: v.st_position,
-                    path: index as u32,
+        let written = (!plan.pictures.is_empty())
+            .then(|| {
+                let looks = paths.iter().map(|path| Look {
+                    color: path.color,
+                    bounds: path.clipped_bounds(),
+                    clip: seen(path, room).map_or(Bounds::default(), |(clip, _)| clip),
+                });
+                anyhow::Ok(Written {
+                    vertices: writer.write(&cut.vertices)?,
+                    places: writer.write(&places)?,
+                    looks: writer.write_iter(looks)?,
                 })
-            });
-        let vertices = writer.write_iter(Counted {
-            inner: vertices,
-            remaining: count,
-        })?;
-        plan.written = Some((vertices, writer.write(&places)?));
+            })
+            .transpose();
+        renderer.fast_path_pictures.cut = cut;
+        plan.written = written?;
         let own = renderer
             .path_intermediate_texture
             .clone()
@@ -321,7 +593,7 @@ impl Plan {
         viewport: Size<DevicePixels>,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<()> {
-        let Some((vertices, places)) = &self.written else {
+        let Some(written) = &self.written else {
             return Ok(());
         };
         let from = self.round * MAX_PICTURES;
@@ -354,19 +626,44 @@ impl Plan {
             let encoder = commands
                 .renderCommandEncoderWithDescriptor(&descriptor)
                 .context("creating path picture encoder")?;
+            // Four times a power of two, and past the picture on every side: a triangle of which only a part lies in the
+            // picture is then not clipped, which would give it new corners. See the vertex shader.
+            let side = viewport.width.0.max(viewport.height.0).max(1) as u32;
+            let side = side.next_power_of_two() as f32;
+            encoder.setViewport(MTLViewport {
+                originX: -side as f64,
+                originY: -side as f64,
+                width: 4. * side as f64,
+                height: 4. * side as f64,
+                znear: 0.,
+                zfar: 1.,
+            });
+            encoder.setScissorRect(MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: picture.width(),
+                height: picture.height(),
+            });
             encoder.setRenderPipelineState(&renderer.fast_path_pictures.draw);
-            // SAFETY: Both bindings hold this frame's vertices and places at aligned offsets, in the layouts of the
+            // SAFETY: The bindings hold this frame's vertices, places and looks at aligned offsets, in the layouts of the
             // shader's structs, and the range lies within the vertices. Metal retains the buffers, `writer.finish`
             // publishes them before submission, and the viewport's bytes are copied from a live value.
             unsafe {
+                let Written {
+                    vertices,
+                    places,
+                    looks,
+                } = written;
                 encoder.setVertexBuffer_offset_atIndex(Some(&vertices.buffer), vertices.offset, 0);
                 encoder.setVertexBytes_length_atIndex(
-                    NonNull::from(&viewport).cast(),
-                    mem::size_of_val(&viewport),
+                    NonNull::from(&side).cast(),
+                    mem::size_of_val(&side),
                     1,
                 );
                 encoder.setVertexBuffer_offset_atIndex(Some(&places.buffer), places.offset, 2);
+                encoder.setVertexBuffer_offset_atIndex(Some(&looks.buffer), looks.offset, 3);
                 encoder.setFragmentBuffer_offset_atIndex(Some(&places.buffer), places.offset, 2);
+                encoder.setFragmentBuffer_offset_atIndex(Some(&looks.buffer), looks.offset, 3);
                 encoder.drawPrimitives_vertexStart_vertexCount(
                     MTLPrimitiveType::Triangle,
                     range.start,
@@ -391,9 +688,10 @@ impl Plan {
         mut encoder: Encoder,
         rebind: impl Fn(&ProtocolObject<dyn MTLRenderCommandEncoder>),
     ) -> Result<Encoder> {
-        let (mut at, end) = (self.next, self.next + count);
-        self.next = end;
-        let Some((_, places)) = self.written.clone() else {
+        let place = |path: usize| self.first.get(path).map_or(0, |&place| place as usize);
+        let (mut at, end) = (place(self.next), place(self.next + count));
+        self.next += count;
+        let Some(Written { places, .. }) = self.written.clone() else {
             return Ok(encoder);
         };
         while at < end {
@@ -457,48 +755,73 @@ fn picture(renderer: &MetalRenderer, slot: usize) -> Result<&ProtocolObject<dyn 
     .context("missing path picture")
 }
 
-/// An iterator whose length is known ahead, which `write_iter` needs to reserve its slots.
-struct Counted<I> {
-    inner: I,
-    remaining: usize,
-}
-
-impl<I: Iterator> Iterator for Counted<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        let item = self.inner.next()?;
-        self.remaining = self.remaining.saturating_sub(1);
-        Some(item)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<I: Iterator> ExactSizeIterator for Counted<I> {}
-
 #[cfg(test)]
 mod tests {
-    use super::Shelves;
+    use super::{CELL, Shelves, cells, step};
+    use gpui::{ScaledPixels, point};
+
+    /// Every pixel a triangle covers lies in a cell it is said to reach, and few others are.
+    #[test]
+    fn a_triangle_reaches_the_cells_its_pixels_lie_in() {
+        let mut seed = 11u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(48_271) % 0x7fff_ffff;
+            (seed % 90_000) as f32 / 100. - 100.
+        };
+        let (mut said, mut held) = (0, 0);
+        for thin in [false, true].repeat(60) {
+            let mut at = [(next(), next()), (next(), next()), (next(), next())];
+            if thin {
+                at[2] = (at[1].0 + 1.5, at[1].1 + 0.5);
+            }
+            let window = [10., 20., 700., 600.];
+            let mut reached = std::collections::HashSet::new();
+            let corners = at.map(|(x, y)| point(ScaledPixels(x), ScaledPixels(y)));
+            cells(corners, window, |row, from, to| {
+                assert!(from <= to);
+                reached.extend((from..=to).map(|column| (column, row)));
+            });
+            let mut covered = std::collections::HashSet::new();
+            let side = |p: (f32, f32), q: (f32, f32), x: f32, y: f32| {
+                (q.0 - p.0) * (y - p.1) - (q.1 - p.1) * (x - p.0)
+            };
+            // four samples a pixel
+            for (y, x) in (40..1200).flat_map(|y| (20..1400).map(move |x| (y, x))) {
+                let (x, y) = (x as f32 / 2. + 0.25, y as f32 / 2. + 0.25);
+                let [a, b, c] =
+                    [(at[0], at[1]), (at[1], at[2]), (at[2], at[0])].map(|(p, q)| side(p, q, x, y));
+                if (a >= 0. && b >= 0. && c >= 0.) || (a <= 0. && b <= 0. && c <= 0.) {
+                    covered.insert((x as i32 / CELL, y as i32 / CELL));
+                }
+            }
+            assert!(
+                covered.is_subset(&reached),
+                "{at:?}: {covered:?} in {reached:?}"
+            );
+            said += reached.len();
+            held += covered.len();
+        }
+        assert!(said < held * 5 / 4, "{said} cells said, {held} held");
+    }
 
     /// The sides of the squares and where they are seen, laid in as many pictures as they take.
     fn laid(boxes: &[[i32; 4]], room: [i32; 2]) -> Vec<Vec<[i32; 4]>> {
         let mut shelves = Shelves::default();
         let mut pictures = vec![Vec::new()];
         for &[x, y, w, h] in boxes {
-            let place = shelves.place([x, y], [w, h], room).unwrap_or_else(|| {
-                shelves = Shelves::default();
-                pictures.push(Vec::new());
-                shelves
-                    .place([x, y], [w, h], room)
-                    .expect("an empty picture holds what the window shows")
-            });
+            let place = shelves
+                .place([x, y], [w, h], room, step(w, h))
+                .unwrap_or_else(|| {
+                    shelves = Shelves::default();
+                    pictures.push(Vec::new());
+                    shelves
+                        .place([x, y], [w, h], room, step(w, h))
+                        .expect("an empty picture holds what the window shows")
+                });
             assert_eq!(
-                [(place[0] - x) & 1, (place[1] - y) & 1],
+                [(place[0] - x) % step(w, h), (place[1] - y) % step(w, h)],
                 [0, 0],
-                "moved by even pixels"
+                "moved by whole steps"
             );
             assert!(place[0] >= 0 && place[1] >= 0);
             assert!(place[0] + w <= room[0] && place[1] + h <= room[1]);

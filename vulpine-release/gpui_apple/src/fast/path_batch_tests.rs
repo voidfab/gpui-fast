@@ -347,3 +347,89 @@ fn the_pictures_a_frame_adds_are_few_and_let_go() {
     }
     assert_eq!(renderer.fast_path_pictures.added.count(), 0);
 }
+
+/// A large path of lines is drawn in parts, only where its lines are. It looks the same whatever is drawn before it, and
+/// as it does drawn whole.
+#[test]
+fn a_large_path_cut_into_parts_looks_the_same_among_others() {
+    const WIDE: f32 = 700.;
+    let shot = |renderer: &mut MetalRenderer, whole: bool, before: &[(f32, f32)]| {
+        let mut path = Path::new(point(px(20.), px(30.)));
+        let mut seed = 5u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(48_271) % 0x7fff_ffff;
+            (seed % 66_000) as f32 / 100. + 10.
+        };
+        let solid = (point(0., 1.), point(0., 1.), point(0., 1.));
+        for index in 0..14 {
+            let (a, b) = ((next(), next()), (next(), next()));
+            path.move_to(point(px(a.0), px(a.1)));
+            if index % 2 == 0 {
+                path.curve_to(point(px(b.0), px(b.1)), point(px(a.0), px(b.1)));
+            }
+            let long = (b.0 - a.0).hypot(b.1 - a.1);
+            let (x, y) = ((a.1 - b.1) / long, (b.0 - a.0) / long);
+            let at = |p: (f32, f32), by: f32| point(px(p.0 + x * by), px(p.1 + y * by));
+            path.push_triangle((at(a, 0.), at(a, 1.2), at(b, 0.)), solid);
+            path.push_triangle((at(a, 1.2), at(b, 1.2), at(b, 0.)), solid);
+        }
+        if whole {
+            // triangles of no area over every cell: nothing is drawn by them, and nothing is worth cutting out
+            for y in 0..11 {
+                let y = px(y as f32 * 64. + 32.);
+                let (from, to) = (point(px(0.), y), point(px(WIDE), y));
+                path.push_triangle((from, to, to), solid);
+            }
+        }
+        let frame = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(WIDE), ScaledPixels(WIDE)),
+        );
+        let mut path = path.scale(1.);
+        path.content_mask = ContentMask { bounds: frame };
+        path.color = linear_gradient(
+            60.,
+            linear_color_stop(rgba(0xffffffc0), 0.),
+            linear_color_stop(rgba(0xff5500a0), 1.),
+        );
+        // the gradient is laid over the box, which the added triangles must not change
+        path.bounds = frame;
+        let mut scene = Scene::default();
+        // paths of no colour, which take places of their own
+        for (w, h) in before {
+            let corners = [(100., 90.), (100. + w, 90.), (100., 90. + h)];
+            let mut first = polygon(&corners).scale(1.);
+            first.content_mask = ContentMask { bounds: frame };
+            first.color = rgba(0xffffff00).into();
+            scene.insert_primitive(first);
+        }
+        scene.insert_primitive(path);
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(700), DevicePixels(700)))
+            .expect("a readback")
+    };
+    let mut renderer = renderer();
+    let whole = shot(&mut renderer, true, &[]);
+    let cut = shot(&mut renderer, false, &[]);
+    let drawn = whole.pixels().filter(|pixel| pixel.0[0] > 0).count();
+    let neighbours: [&[(f32, f32)]; 8] = [
+        &[(33.3, 71.9)],
+        &[(5., 5.)],
+        &[(190., 60.)],
+        &[(333., 201.)],
+        &[(9., 130.), (40., 40.)],
+        &[(90., 65.); 5],
+        &[(500., 90.); 4],
+        &[(21., 17.); 90],
+    ];
+    for before in neighbours {
+        assert_eq!(apart(&cut, &shot(&mut renderer, false, before)), (0, 0));
+        assert_eq!(apart(&whole, &shot(&mut renderer, true, before)), (0, 0));
+    }
+    // Drawn whole it is as good as the same: the chip's sums for a line hundreds of px long are out by up to 1/1000 px,
+    // so one of the four samples of a pixel may fall to the other side of an edge that runs through it.
+    assert!(drawn > 50_000);
+    let (pixels, most) = apart(&whole, &cut);
+    assert!(pixels <= 1 && most <= 64, "{pixels} apart, by {most}");
+}
