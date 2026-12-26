@@ -5,7 +5,12 @@
 //!
 //! The texture is of the picture's size exactly, so an atlas has no room left in it and nothing is ever written there
 //! again: windows share it without knowing. Each atlas counts its own tile. A window that closes or drops the picture lets
-//! go of its hold and leaves the others'. This module's hold ends when a window drops the picture, or with the picture.
+//! go of its hold and leaves the others'.
+//!
+//! What frees it: from the first window that takes it the windows alone hold it, so it goes with the last of them that
+//! closes or drops the picture, though the app keeps the picture itself. One no window has taken yet is held here. It goes
+//! when a window drops the picture; or, once the app has let go of the picture, the next time a picture is given, dropped
+//! or first drawn.
 
 use std::borrow::Cow;
 use std::ptr::NonNull;
@@ -30,21 +35,42 @@ use crate::metal_renderer::MetalRenderer;
 const SIDES: std::ops::RangeInclusive<i32> = 1024..=16384;
 
 /// A picture's texture on its way into an atlas.
-pub(crate) type Adopting = Option<(Texture, Size<DevicePixels>)>;
+pub(crate) type Adopting = Option<(Held, Size<DevicePixels>)>;
 
-type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+/// A picture's texture, counted: an atlas that took it holds one.
+pub(crate) type Held = Arc<Texture>;
+
+pub(crate) struct Texture(Retained<ProtocolObject<dyn MTLTexture>>);
+
+// SAFETY: Metal's objects may be used from any thread; objc2-metal leaves a texture unmarked because its contents may be
+// written from two at once. This one's are written before it is put here and never again.
+unsafe impl Send for Texture {}
+// SAFETY: as above.
+unsafe impl Sync for Texture {}
+
+/// Who keeps it: this module until a window takes it, then the windows.
+enum Kept {
+    Here(Held),
+    ByWindows(Weak<Texture>),
+}
 
 struct Given {
     of: Weak<RenderImage>,
     key: RenderImageParams,
     /// The registry id of the device it is on.
     device: u64,
-    texture: Texture,
+    kept: Kept,
 }
 
-// SAFETY: Metal's objects may be used from any thread; objc2-metal leaves a texture unmarked because its contents may be
-// written from two at once. This one's are written before it is put here and never again.
-unsafe impl Send for Given {}
+impl Given {
+    fn is_there(&self) -> bool {
+        let held = match &self.kept {
+            Kept::Here(_) => true,
+            Kept::ByWindows(texture) => texture.strong_count() > 0,
+        };
+        held && self.of.strong_count() > 0
+    }
+}
 
 static GIVEN: Mutex<Vec<Given>> = Mutex::new(Vec::new());
 
@@ -61,7 +87,7 @@ pub fn give(image: &Arc<RenderImage>) {
             image_id: image.id,
             frame_index,
         };
-        if find(&key, id).is_some() {
+        if is_given(&key, id) {
             continue;
         }
         // what cannot be put there ahead is left to the frame that draws it, which says why it cannot
@@ -72,16 +98,30 @@ pub fn give(image: &Arc<RenderImage>) {
             of: Arc::downgrade(image),
             key,
             device: id,
-            texture,
+            kept: Kept::Here(Arc::new(texture)),
         });
     }
 }
 
-fn find(key: &RenderImageParams, device: u64) -> Option<Texture> {
+fn is_given(key: &RenderImageParams, device: u64) -> bool {
     let mut given = GIVEN.lock();
-    given.retain(|g| g.of.strong_count() > 0);
-    let found = given.iter().find(|g| g.device == device && g.key == *key);
-    found.map(|g| g.texture.clone())
+    given.retain(Given::is_there);
+    given.iter().any(|g| g.device == device && g.key == *key)
+}
+
+/// The texture for a window, which holds it from here on.
+fn take(key: &RenderImageParams, device: u64) -> Option<Held> {
+    let mut given = GIVEN.lock();
+    given.retain(Given::is_there);
+    let found = given
+        .iter_mut()
+        .find(|g| g.device == device && g.key == *key)?;
+    let texture = match &found.kept {
+        Kept::Here(texture) => texture.clone(),
+        Kept::ByWindows(texture) => texture.upgrade()?,
+    };
+    found.kept = Kept::ByWindows(Arc::downgrade(&texture));
+    Some(texture)
 }
 
 /// A frame of `image` in a texture of its size, as an atlas would make it.
@@ -132,7 +172,7 @@ fn uploaded(
             width * 4,
         );
     }
-    Some(texture)
+    Some(Texture(texture))
 }
 
 /// The tile of a picture given ahead that this atlas does not have yet; None leaves the atlas to do as it does.
@@ -146,10 +186,10 @@ pub(crate) fn adopt(
     if state.contains(key) {
         return None;
     }
-    let texture = find(image, state.backend.device.registryID())?;
+    let texture = take(image, state.backend.device.registryID())?;
     let size = Size {
-        width: DevicePixels(texture.width() as i32),
-        height: DevicePixels(texture.height() as i32),
+        width: DevicePixels(texture.0.width() as i32),
+        height: DevicePixels(texture.0.height() as i32),
     };
     state.backend.fast_given = Some((texture, size));
     let tile = state.get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(&[])))));
@@ -158,7 +198,7 @@ pub(crate) fn adopt(
 
 /// Puts the texture being adopted among the atlas's own, its one tile the whole of it.
 pub(crate) fn insert(atlas: &mut MetalAtlasTextures) -> Option<AtlasTile> {
-    let (metal_texture, size) = atlas.fast_given.take()?;
+    let (held, size) = atlas.fast_given.take()?;
     let list = &mut atlas.polychrome_textures;
     let index = list.free_list.pop().unwrap_or_else(|| {
         list.textures.push(None);
@@ -170,8 +210,9 @@ pub(crate) fn insert(atlas: &mut MetalAtlasTextures) -> Option<AtlasTile> {
             kind: AtlasTextureKind::Polychrome,
         },
         allocator: etagere::BucketedAtlasAllocator::new(size_to_etagere(size)),
-        metal_texture,
+        metal_texture: held.0.clone(),
         live_atlas_keys: 0,
+        fast_given: Some(held),
     });
     let tile = texture.allocate(size);
     debug_assert!(tile.is_some(), "an empty texture has room for its own size");
