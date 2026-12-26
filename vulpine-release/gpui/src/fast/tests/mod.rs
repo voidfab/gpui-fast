@@ -36,4 +36,6 @@ mod text;
 mod text_shaping;
 mod tracked_entities;
 mod truncation;
+// vulpine (FOX9-f02b62d1)
+mod unseen;
 mod wheel_notifies;

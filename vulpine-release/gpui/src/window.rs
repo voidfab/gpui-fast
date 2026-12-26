@@ -1095,6 +1095,7 @@ pub(crate) struct DeferredDraw {
     /// any phase, restored when its prepaint is reused.
     pub(crate) accessed_entities: FxHashSet<EntityId>,
     pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
+    pub(crate) fast_unseen: bool,
 }
 
 pub(crate) struct Frame {
@@ -4384,7 +4385,11 @@ impl Window {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
-                                    element.prepaint(window, cx);
+                                    let unseen = window.next_frame.deferred_draws[deferred_draw_ix]
+                                        .fast_unseen;
+                                    crate::fast::unseen::with(window, unseen, |window| {
+                                        element.prepaint(window, cx)
+                                    });
                                 });
                             });
                         });
@@ -4441,7 +4446,11 @@ impl Window {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
                             window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                element.paint(window, cx);
+                                crate::fast::unseen::with(
+                                    window,
+                                    deferred_draw.fast_unseen,
+                                    |window| element.paint(window, cx),
+                                );
                             });
                         })
                     })
@@ -4527,6 +4536,7 @@ impl Window {
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                     enclosing_retained: crate::fast::retained::EnclosingRetained::default(),
+                    fast_unseen: deferred_draw.fast_unseen,
                 }),
         );
     }
@@ -5016,6 +5026,7 @@ impl Window {
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
             enclosing_retained: crate::fast::retained::enclosing_retained(self),
+            fast_unseen: crate::fast::unseen::is(self),
         });
     }
 
@@ -5956,6 +5967,9 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
+        if crate::fast::unseen::is(self) {
+            return;
+        }
         if focus_handle.is_focused(self) {
             self.next_frame.focus = Some(focus_handle.id);
         }
@@ -6021,7 +6035,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        if focus_handle.is_focused(self) {
+        if focus_handle.is_focused(self) && !crate::fast::unseen::is(self) {
             let cx = self.to_async(cx);
             self.next_frame.input_handlers.push(Some(
                 PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
@@ -7703,6 +7717,9 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        if crate::fast::unseen::is(self) {
+            return;
+        }
         crate::fast::a11y::A11yLog::action(&mut self.a11y.nodes.fast, node_id, action);
         self.a11y
             .action_listeners

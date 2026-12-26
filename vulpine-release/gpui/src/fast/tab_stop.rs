@@ -28,6 +28,8 @@ pub(crate) struct TabStopMap {
     pub(crate) insertion_history: Vec<TabStopOperation>,
     /// The order and lookup for `insertion_history`, once queried.
     index: RefCell<Option<TabStopIndex>>,
+    /// While what is painted is [`crate::fast::unseen`], nothing is inserted.
+    pub(crate) unseen: bool,
 }
 
 /// The queryable form of a [`TabStopMap`]'s insertion history.
@@ -144,6 +146,9 @@ impl TabStopIndex {
 
 impl TabStopMap {
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
+        if self.unseen {
+            return;
+        }
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle.clone()));
         self.index.get_mut().take();

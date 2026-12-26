@@ -164,6 +164,8 @@ pub(crate) struct RetainedContext {
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) text_style: TextStyle,
     pub(crate) opacity: f32,
+    /// See [`crate::fast::unseen`].
+    pub(crate) unseen: bool,
 }
 
 /// What it takes to lay a view out as it was laid out last frame without
@@ -665,6 +667,7 @@ impl Window {
             && !self.fonts_stale()
             && context.bounds == bounds
             && context.opacity == self.element_opacity
+            && context.unseen == crate::fast::unseen::is(self)
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
@@ -968,6 +971,7 @@ impl Window {
                     content_mask: ContentMask::default(),
                     text_style: TextStyle::default(),
                     opacity: 1.,
+                    unseen: false,
                 }),
                 dependencies: RenderDependencies::default(),
                 own_dependencies: RenderDependencies::default(),
@@ -1038,6 +1042,7 @@ impl Window {
             content_mask: self.content_mask(),
             text_style: self.text_style(),
             opacity: self.element_opacity,
+            unseen: crate::fast::unseen::is(self),
         };
         let end = self.prepaint_index();
         let retained = &mut self.next_frame.retained;

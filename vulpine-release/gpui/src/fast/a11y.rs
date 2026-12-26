@@ -300,9 +300,11 @@ pub(crate) fn actions_index(window: &Window) -> usize {
 /// logged: either accessibility is active and the last frame did not leave a
 /// reusable log, or accessibility turned off after a frame that logged nodes
 /// and action listeners whose ranges cannot be copied into an inactive frame.
+/// The same all through a frame, whether or not what is drawn is
+/// [`crate::fast::unseen`].
 #[inline]
 pub(crate) fn stale(a11y: &A11y) -> bool {
-    if a11y.is_active() {
+    if a11y.active_this_frame {
         !a11y.nodes.fast.previous_recorded
     } else {
         a11y.nodes.fast.previous_active
