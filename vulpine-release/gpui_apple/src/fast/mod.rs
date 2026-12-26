@@ -25,6 +25,11 @@ pub(crate) mod font_traits;
 // vulpine (HFX55, FOX9-d896015b): a picture's pixels put on the GPU ahead, once for every window.
 pub(crate) mod given_images;
 pub(crate) mod layers;
+// vulpine (FOX9-1ce22e1d): paths drawn together against the same paths drawn one at a time, read back.
+#[cfg(test)]
+mod path_batch_tests;
+// vulpine (FOX9-1ce22e1d): every path resolved by itself, before the page's pass.
+pub(crate) mod path_pictures;
 pub(crate) mod paths;
 pub(crate) mod rounded_clip;
 #[cfg(feature = "vulpine-effect")]

@@ -5,7 +5,8 @@
 //! the path sprite is composited, avoiding applying coverage twice.
 
 pub fn source(source: &str) -> String {
-    let mut source = source.to_owned();
+    // vulpine (FOX9-1ce22e1d): the paths' own shaders, `fast::path_pictures`.
+    let mut source = format!("{source}\n{}", include_str!("path_pictures.metal"));
     for name in [
         "quad_fragment",
         "shadow_fragment",
@@ -13,6 +14,7 @@ pub fn source(source: &str) -> String {
         "monochrome_sprite_fragment",
         "polychrome_sprite_fragment",
         "path_sprite_fragment",
+        "fast_path_copy_fragment",
         "surface_fragment",
         "surface_bgra_fragment",
     ] {
@@ -35,7 +37,7 @@ pub fn source(source: &str) -> String {
             }
         }
         let body = &source[body_start + 1..body_end];
-        let premultiplied = name == "path_sprite_fragment";
+        let premultiplied = matches!(name, "path_sprite_fragment" | "fast_path_copy_fragment");
         let body = mask_returns(body, premultiplied);
         source.replace_range(body_start + 1..body_end, &body);
         source.insert_str(signature_end, ", constant FastRoundedClip *fast_clip_shapes [[buffer(28)]], constant uint &fast_clip_enabled [[buffer(29)]]");

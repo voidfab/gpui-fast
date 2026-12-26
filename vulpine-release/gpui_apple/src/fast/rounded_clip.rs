@@ -1,13 +1,15 @@
 // Modified by Longbridge for gpui-fast.
 //! Evaluate independent rounded padding edges directly in colour fragments.
 //! Nested scopes append geometry and siblings restore the enclosing stack.
-//! Only actual path batches restart the colour pass; rounded containers do
-//! not allocate textures or encode mask render passes.
+//! Rounded containers do not allocate textures or encode mask render passes,
+//! and paths are drawn before the colour pass begins (`fast::path_pictures`).
 
 use std::{mem, ptr::NonNull};
 
 use anyhow::{Context as _, Result};
-use gpui::{AtlasTextureId, DevicePixels, LayerFrame, PrimitiveBatch, Scene, Size};
+use gpui::{
+    AtlasTextureId, DevicePixels, LayerFrame, Path, PrimitiveBatch, ScaledPixels, Scene, Size,
+};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
@@ -16,6 +18,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLResourceOptions, MTLTexture,
 };
 
+use crate::fast::path_pictures::Plan;
 use crate::metal_renderer::{
     InstanceBindings, InstanceBufferWriter, MetalRenderer, new_command_encoder_for_texture,
     write_instances,
@@ -50,6 +53,44 @@ pub(crate) fn has_groups(scene: &Scene) -> bool {
         .polychrome_sprites
         .iter()
         .any(|sprite| group(scene, sprite.tile.texture_id).is_some())
+}
+
+/// Appends the paths of `scene` and of the groups in it, in the order [`encode`] draws them.
+fn collect_paths<'a>(scene: &'a Scene, paths: &mut Vec<&'a Path<ScaledPixels>>) {
+    if !has_groups(scene) {
+        paths.extend(&scene.paths);
+        return;
+    }
+    for batch in scene.batches() {
+        match batch {
+            PrimitiveBatch::Paths(range) => paths.extend(&scene.paths[range]),
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                if let Some(child) =
+                    group(scene, texture_id).and_then(|frame| frame.content.scene())
+                {
+                    for _ in range {
+                        collect_paths(child, paths);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gives the paths of `scene` and its groups their places and draws the first of them; no pass may be open.
+fn draw_paths_ahead(
+    renderer: &mut MetalRenderer,
+    scene: &Scene,
+    writer: &mut InstanceBufferWriter,
+    viewport: Size<DevicePixels>,
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<Plan> {
+    let mut paths = Vec::new();
+    collect_paths(scene, &mut paths);
+    let plan = Plan::new(renderer, &paths, writer, viewport)?;
+    plan.draw_ahead(renderer, viewport, commands)?;
+    Ok(plan)
 }
 
 pub(crate) fn default_mask(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
@@ -124,6 +165,7 @@ pub(crate) fn draw(
     let queue = renderer.command_queue.clone();
     let command_buffer = queue.commandBuffer().context("creating command buffer")?;
     crate::fast::dynamic_textures::encode_uploads(&command_buffer);
+    let mut plan = draw_paths_ahead(renderer, scene, writer, viewport, &command_buffer)?;
     let alpha = if renderer.opaque { 1. } else { 0. };
     let encoder = new_command_encoder_for_texture(
         &command_buffer,
@@ -144,6 +186,7 @@ pub(crate) fn draw(
         texture,
         viewport,
         &command_buffer,
+        &mut plan,
         &mut Vec::new(),
         surface_textures,
         encoder,
@@ -167,9 +210,11 @@ pub(crate) fn draw_tile(
 ) -> Result<()> {
     let old_texture = renderer.path_intermediate_texture.take();
     let old_msaa = renderer.path_intermediate_msaa_texture.take();
+    let old_added = mem::take(&mut renderer.fast_path_pictures.added);
     let result = (|| {
         renderer.update_path_intermediate_textures(viewport)?;
         let bindings = write_instances(scene, writer)?;
+        let mut plan = draw_paths_ahead(renderer, scene, writer, viewport, commands)?;
         let encoder =
             new_command_encoder_for_texture(commands, texture, viewport, Some(background))?;
         encode(
@@ -180,6 +225,7 @@ pub(crate) fn draw_tile(
             texture,
             viewport,
             commands,
+            &mut plan,
             &mut Vec::new(),
             surface_textures,
             encoder,
@@ -189,6 +235,7 @@ pub(crate) fn draw_tile(
     })();
     renderer.path_intermediate_texture = old_texture;
     renderer.path_intermediate_msaa_texture = old_msaa;
+    renderer.fast_path_pictures.added = old_added;
     result
 }
 
@@ -201,6 +248,7 @@ fn encode(
     texture: &ProtocolObject<dyn MTLTexture>,
     viewport: Size<DevicePixels>,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    plan: &mut Plan,
     clips: &mut Vec<Clip>,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
@@ -254,6 +302,7 @@ fn encode(
                             texture,
                             viewport,
                             commands,
+                            plan,
                             clips,
                             surface_textures,
                             encoder,
@@ -264,10 +313,14 @@ fn encode(
                         if let Some(effect) =
                             crate::fast::shader_effect::Effect::find(child, sprite.bounds)
                         {
-                            encoder =
-                                effect.apply(renderer, texture, viewport, commands, encoder, |e| {
-                                    bind(e, clips, &renderer.device)
-                                })?;
+                            encoder = effect.apply(
+                                renderer,
+                                texture,
+                                viewport,
+                                commands,
+                                encoder,
+                                |e| bind(e, clips, &renderer.device),
+                            )?;
                         }
                         clips.pop();
                         renderer.fast_layers.note_composited(scene);
@@ -278,15 +331,15 @@ fn encode(
                 }
             }
             PrimitiveBatch::Paths(range) => {
-                encoder.endEncoding();
-                let paths = &scene.paths[range];
-                let drawn =
-                    renderer.draw_paths_to_intermediate(paths, writer, viewport, commands)?;
-                encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
-                bind(&encoder, clips, &renderer.device);
-                if drawn {
-                    renderer.draw_paths_from_intermediate(paths, writer, viewport, &encoder)?;
-                }
+                encoder = plan.copy(
+                    range.len(),
+                    renderer,
+                    texture,
+                    viewport,
+                    commands,
+                    encoder,
+                    |e| bind(e, clips, &renderer.device),
+                )?;
             }
             PrimitiveBatch::Surfaces(range) => renderer.draw_surfaces(
                 &scene.surfaces[range.clone()],
