@@ -26,7 +26,10 @@ use std::{
     cell::Cell,
     ops::Range,
     ptr::NonNull,
-    sync::Mutex,
+    sync::{
+        Mutex, PoisonError,
+        mpsc::{Receiver, Sender, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -415,18 +418,28 @@ thread_local! {
     static MAP_BYTES: Cell<usize> = const { Cell::new(0) };
     /// Libraries and sets of pipelines this thread made.
     static MADE: Cell<usize> = const { Cell::new(0) };
+    /// The next library or set of pipelines this thread makes: says it is about to be, and waits to go on.
+    static STOPS: Cell<Option<(Sender<()>, Receiver<()>)>> = const { Cell::new(None) };
     /// A strip's weight on this thread, in place of what the pace allows.
     static STRIP: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub(super) fn count_made() {
     MADE.set(MADE.get() + 1);
+    if let Some((reached, go)) = STOPS.take() {
+        reached.send(()).expect("the test waits");
+        let _ = go.recv();
+    }
 }
+
+/// One test at a time has what was made ready.
+static SHELF: Mutex<()> = Mutex::new(());
 
 /// HFX55 (FOX9-726417e9): once the shaders were made ready on another thread, a window's first frame with each effect
 /// makes none, in both formats a window has, and draws what it did.
 #[test]
 fn the_first_frame_with_an_effect_made_ready_makes_no_pipeline() -> Result<()> {
+    let _alone = SHELF.lock().unwrap_or_else(PoisonError::into_inner);
     let ready = std::thread::spawn(super::make_ready);
     ready.join().expect("made ready");
     let renderer = MetalRenderer::new_headless(Default::default())?;
@@ -440,6 +453,29 @@ fn the_first_frame_with_an_effect_made_ready_makes_no_pipeline() -> Result<()> {
     ascii_and_crt_draw_as_they_did_before_draft()?;
     assert_eq!(MADE.get(), 0);
     Ok(())
+}
+
+/// While another thread is in the middle of making the shaders ready, a window draws both effects and never waits for it.
+#[test]
+fn a_frame_does_not_wait_for_effects_being_made_ready() {
+    let _alone = SHELF.lock().unwrap_or_else(PoisonError::into_inner);
+    super::ahead::empty();
+    let ((reached, stopped), (go, goes)) = (channel(), channel());
+    let ready = std::thread::spawn(move || {
+        STOPS.set(Some((reached, goes)));
+        super::make_ready();
+    });
+    stopped.recv().expect("it began");
+    let (done, drawn) = channel();
+    std::thread::spawn(move || {
+        let both = hold_card().and_then(|()| ascii_and_crt_draw_as_they_did_before_draft());
+        let _ = done.send(both.map(|()| MADE.get()));
+    });
+    let made = drawn.recv_timeout(Duration::from_secs(30));
+    let made = made.expect("the window waits for the other thread");
+    assert!(made.expect("drawn") > 0, "it made its own");
+    go.send(()).expect("it stands there still");
+    ready.join().expect("made ready");
 }
 
 pub(super) fn draft_is_broken() -> bool {

@@ -28,6 +28,11 @@ fn all() -> MutexGuard<'static, Vec<Made>> {
     MADE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(test)]
+pub(super) fn empty() {
+    all().clear();
+}
+
 fn find(device: u64, kind: u32, target: Option<MTLPixelFormat>) -> Option<Vec<Pipeline>> {
     let source = source_of(kind);
     let all = all();
