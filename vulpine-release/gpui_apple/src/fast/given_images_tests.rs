@@ -12,7 +12,7 @@ use gpui::{
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::MTLTexture;
 
-use super::{GIVEN, give};
+use super::{GIVEN, Kept, give};
 use crate::metal_renderer::MetalRenderer;
 
 const SIDES: [u32; 2] = [1100, 1030];
@@ -76,7 +76,10 @@ fn frame(window: &mut MetalRenderer, tile: AtlasTile) -> Result<image::RgbaImage
 }
 
 fn given_now(image: &RenderImage) -> bool {
-    GIVEN.lock().iter().any(|g| g.key == key(image))
+    GIVEN
+        .lock()
+        .iter()
+        .any(|g| g.is_there() && g.key == key(image))
 }
 
 fn give_elsewhere(image: &Arc<RenderImage>) {
@@ -133,7 +136,7 @@ fn a_window_that_closes_or_drops_the_picture_leaves_the_others() -> Result<()> {
     drop(closes);
     assert!(given_now(&image), "a window that comes next has it still");
     drops.sprite_atlas().remove(&AtlasKey::Image(key(&image)));
-    assert!(!given_now(&image));
+    assert!(!given_now(&image), "dropped");
     assert!(
         drops
             .sprite_atlas()
@@ -143,6 +146,34 @@ fn a_window_that_closes_or_drops_the_picture_leaves_the_others() -> Result<()> {
     assert!(frame(&mut stays, tiles[2])? == before);
     // shown again after the drop: that window uploads it, as it would any
     assert!(drawn(&drops, &image)?.1);
+    Ok(())
+}
+
+/// The last window that shows it closes, and it is off the GPU, though the app has the picture still.
+#[test]
+fn the_last_window_that_closes_frees_a_picture_given_ahead() -> Result<()> {
+    let image = picture(SIDES);
+    give_elsewhere(&image);
+    let window = || MetalRenderer::new_headless(Default::default());
+    let (first, last) = (window()?, window()?);
+    for window in [&first, &last] {
+        assert!(!drawn(window, &image)?.1);
+    }
+    let texture = {
+        let given = GIVEN.lock();
+        let given = given.iter().find(|g| g.key == key(&image));
+        match &given.expect("given").kept {
+            Kept::Here(_) => panic!("held beside the windows that have it"),
+            Kept::ByWindows(texture) => texture.clone(),
+        }
+    };
+    drop(first);
+    assert_eq!(texture.strong_count(), 1, "the last window's hold");
+    drop(last);
+    assert_eq!(texture.strong_count(), 0);
+    assert!(!given_now(&image));
+    // a window that opens after it uploads it, as it would any
+    assert!(drawn(&window()?, &image)?.1);
     Ok(())
 }
 
