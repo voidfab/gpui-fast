@@ -11,4 +11,4 @@ pub(crate) mod tile_cache;
 pub(crate) use tile_cache::TileCache;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -3,8 +3,8 @@
 //! frame after every path, so that none can. The two pictures must be the same, to the bit.
 
 use gpui::{
-    Background, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Path, Pixels,
-    Quad, ScaledPixels, Scene, linear_color_stop, linear_gradient, point, px, rgb, rgba, size,
+    Background, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges, Path, Pixels, Quad,
+    ScaledPixels, Scene, linear_color_stop, linear_gradient, point, px, rgb, rgba, size,
 };
 
 use crate::metal_renderer::{InstanceBufferPool, MetalRenderer};
@@ -76,16 +76,21 @@ fn scene(shapes: &[Shape], drawn: Drawn) -> Scene {
 
 fn render(renderer: &mut MetalRenderer, scene: &Scene) -> image::RgbaImage {
     renderer
-        .render_scene_to_image(scene, size(DevicePixels(SIDE as i32), DevicePixels(SIDE as i32)))
+        .render_scene_to_image(
+            scene,
+            size(DevicePixels(SIDE as i32), DevicePixels(SIDE as i32)),
+        )
         .expect("a readback")
 }
 
 /// How many pixels differ, and by how much at most.
 fn apart(a: &image::RgbaImage, b: &image::RgbaImage) -> (usize, u8) {
-    a.pixels().zip(b.pixels()).fold((0, 0), |(count, most), (a, b)| {
-        let by = (0..4).map(|c| a.0[c].abs_diff(b.0[c])).max().unwrap_or(0);
-        (count + usize::from(by > 0), most.max(by))
-    })
+    a.pixels()
+        .zip(b.pixels())
+        .fold((0, 0), |(count, most), (a, b)| {
+            let by = (0..4).map(|c| a.0[c].abs_diff(b.0[c])).max().unwrap_or(0);
+            (count + usize::from(by > 0), most.max(by))
+        })
 }
 
 /// Draws `shapes` one at a time and each other way, and reports the ways that differ.
@@ -197,9 +202,8 @@ fn curves_and_gradients_look_as_they_do_one_at_a_time() {
 /// Paths that do not meet but share a pixel at their boxes' edges, and one far from them all.
 #[test]
 fn paths_that_share_only_a_pixel_look_as_they_do_one_at_a_time() {
-    let block = |x: f32, y: f32, w: f32, h: f32| {
-        polygon(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
-    };
+    let block =
+        |x: f32, y: f32, w: f32, h: f32| polygon(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
     check(
         "blocks side by side inside a pixel",
         &[
@@ -213,8 +217,7 @@ fn paths_that_share_only_a_pixel_look_as_they_do_one_at_a_time() {
 }
 
 /// Many thin half-clear lines, as an iris or a map draws them.
-#[test]
-fn a_thicket_of_lines_looks_as_it_does_one_at_a_time() {
+fn thicket(count: usize) -> Vec<Shape> {
     let mut seed = 0x9e37_79b9_u32;
     let mut next = || {
         seed ^= seed << 13;
@@ -222,12 +225,104 @@ fn a_thicket_of_lines_looks_as_it_does_one_at_a_time() {
         seed ^= seed << 5;
         (seed % 12_000) as f32 / 100. + 4.
     };
-    let shapes: Vec<Shape> = (0..40)
+    (0..count)
         .map(|index| {
             let path = line((next(), next()), (next(), next()), 0.4 + next() / 60.);
             let color = [0xffffff90, 0xff7a1a70, 0x30d0ffff, 0x10101058][index % 4];
             (path, rgba(color).into())
         })
-        .collect();
-    check("forty lines", &shapes);
+        .collect()
+}
+
+#[test]
+fn a_thicket_of_lines_looks_as_it_does_one_at_a_time() {
+    check("forty lines", &thicket(40));
+}
+
+/// What else the frame draws first moves where the renderer keeps a path, not how it looks.
+#[test]
+fn a_path_looks_the_same_whatever_paths_come_before_it() {
+    let mut renderer = renderer();
+    let shapes = thicket(12);
+    // all in the lowest corner, which is painted over afterwards
+    let corner = |renderer: &mut MetalRenderer, before: &[(f32, f32)]| {
+        let mut all: Vec<Shape> = before
+            .iter()
+            .map(|&(w, h)| {
+                let shape = polygon(&[(1., 124.), (1. + w, 124.), (1., 124. + h)]);
+                (shape, rgb(0xffffff).into())
+            })
+            .collect();
+        all.extend(shapes.iter().cloned());
+        let mut picture = render(renderer, &scene(&all, Drawn::OneAtATime));
+        for pixel in picture.enumerate_pixels_mut() {
+            if pixel.0 < 40 && pixel.1 > 122 {
+                pixel.2.0 = [0; 4];
+            }
+        }
+        picture
+    };
+    let alone = corner(&mut renderer, &[]);
+    for before in [
+        &[(3.3, 2.2)][..],
+        &[(17.7, 1.1), (4.9, 3.1)],
+        &[(30.1, 3.9), (30.1, 3.9), (30.1, 3.9), (9., 1.), (22.5, 2.5)],
+    ] {
+        let moved = corner(&mut renderer, before);
+        assert_eq!(apart(&alone, &moved), (0, 0), "after {before:?}");
+    }
+}
+
+/// The same on the way a page with a rounded card is drawn.
+#[gpui::test]
+fn paths_in_a_rounded_card_look_as_they_do_one_at_a_time(cx: &mut gpui::TestAppContext) {
+    use gpui::{ParentElement as _, Styled as _};
+    fn card(parted: bool) -> gpui::Div {
+        let paths = move || {
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    for (mut path, color) in thicket(16) {
+                        path.bounds.origin = path.bounds.origin + bounds.origin;
+                        for vertex in &mut path.vertices {
+                            vertex.xy_position = vertex.xy_position + bounds.origin;
+                        }
+                        window.paint_path(path, color);
+                        if parted {
+                            // too faint to change a pixel, and enough to part the batch
+                            window.paint_quad(gpui::fill(bounds, gpui::black().opacity(0.0005)));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .size_full()
+        };
+        gpui::div()
+            .relative()
+            .size(px(64.))
+            .bg(rgb(0x2a5b86))
+            .child(paths())
+            .child(
+                gpui::div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .size(px(48.))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(rgb(0x804020))
+                    .child(paths()),
+            )
+    }
+    let together = super::layers::tests::render_div_fixture(cx, || card(false)).0;
+    let parted = super::layers::tests::render_div_fixture(cx, || card(true)).0;
+    let off = together
+        .iter()
+        .zip(&parted)
+        .map(|(a, b)| a.abs_diff(*b))
+        .fold((0, 0), |(count, most): (usize, u8), by| {
+            (count + usize::from(by > 0), most.max(by))
+        });
+    assert_eq!(off, (0, 0), "channels that differ, and by how much at most");
 }
