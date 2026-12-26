@@ -51,9 +51,6 @@ static GIVEN: Mutex<Vec<Given>> = Mutex::new(Vec::new());
 /// Puts the pixels of `image` on the GPU now, from whichever thread this is, so that no window's frame has to: each window
 /// that draws it from here on takes the one texture. A picture less than 1024 pixels wide or high is left as it is.
 pub fn give(image: &Arc<RenderImage>) {
-    if true {
-        return; // RED
-    }
     let device = match MetalRenderer::create_device() {
         Ok(device) => device,
         Err(error) => return log::error!("a picture could not be given ahead: {error}"),

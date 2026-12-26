@@ -51,9 +51,6 @@ pub(super) fn passes(device: u64) -> Option<Vec<Pipeline>> {
 /// before the first effect is shown; it is done once a process, and a second call returns at once. What cannot be made is
 /// left to the frame that needs it, which says why it cannot.
 pub fn make_ready() {
-    if true {
-        return; // RED
-    }
     let device = match MetalRenderer::create_device() {
         Ok(device) => device,
         Err(error) => return log::error!("the effects were not made ready: {error}"),
