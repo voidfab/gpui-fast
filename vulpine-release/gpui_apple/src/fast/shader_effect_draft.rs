@@ -31,7 +31,7 @@ use block2::RcBlock;
 use objc2::{msg_send, rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLDevice,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLResourceOptions, MTLScissorRect,
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
@@ -868,24 +868,29 @@ fn pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Option<Arc<Vec<Pipeline>
         if let Some((_, built)) = all.iter().find(|(d, _)| *d == id) {
             return built.clone();
         }
+        let built = super::ahead::passes(id).or_else(|| {
+            super::library(device, super::DRAFT)
+                .and_then(|library| build(device, &library))
+                .map_err(|error| {
+                    super::warn_once(&format!("the draft passes did not build: {error}"))
+                })
+                .ok()
+        });
         #[allow(clippy::arc_with_non_send_sync)]
-        let built = build(device)
-            .map(Arc::new)
-            .map_err(|error| super::warn_once(&format!("the draft passes did not build: {error}")))
-            .ok();
+        let built = built.map(Arc::new);
         all.push((id, built.clone()));
         built
     })
 }
 
-fn build(device: &ProtocolObject<dyn MTLDevice>) -> Result<Vec<Pipeline>, String> {
+/// Each of [`PASSES`]' pipelines, in their order.
+pub(super) fn build(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+) -> Result<Vec<Pipeline>, String> {
+    #[cfg(test)]
+    super::tests::count_made();
     let describe = |error: Retained<objc2_foundation::NSError>| error.to_string();
-    let library = device
-        .newLibraryWithSource_options_error(
-            &NSString::from_str(super::source_of(super::DRAFT)),
-            Some(&MTLCompileOptions::new()),
-        )
-        .map_err(describe)?;
     let function = |name: &str| {
         library
             .newFunctionWithName(&NSString::from_str(name))

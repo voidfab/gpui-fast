@@ -63,8 +63,11 @@ pub(crate) const SLOTS: usize = 4;
 
 const SOURCE: &str = include_str!("shader_effect.metal");
 
+#[path = "shader_effect_ahead.rs"]
+mod ahead;
 #[path = "shader_effect_draft.rs"]
 mod draft;
+pub use ahead::make_ready;
 pub(crate) use draft::Desks;
 pub use draft::{DraftWants, draft_wants};
 
@@ -413,26 +416,40 @@ fn pipeline(
         {
             return built.clone();
         }
-        let built = build(device, format, draft)
-            .map_err(|error| warn_once(&format!("the effect pipeline did not build: {error}")))
-            .ok();
+        let built = ahead::shown(id, format, draft).or_else(|| {
+            library(device, if draft { DRAFT } else { 0 })
+                .and_then(|library| build(device, &library, format, draft))
+                .map_err(|error| warn_once(&format!("the effect pipeline did not build: {error}")))
+                .ok()
+        });
         pipelines.built.push((id, format, draft, built.clone()));
         built
     })
 }
 
+type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+/// The library a kind's pipelines are of, compiled from its source.
+fn library(device: &ProtocolObject<dyn MTLDevice>, kind: u32) -> Result<Library, String> {
+    #[cfg(test)]
+    tests::count_made();
+    device
+        .newLibraryWithSource_options_error(
+            &NSString::from_str(source_of(kind)),
+            Some(&MTLCompileOptions::new()),
+        )
+        .map_err(|error| error.to_string())
+}
+
 fn build(
     device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
     format: MTLPixelFormat,
     draft: bool,
 ) -> Result<Pipeline, String> {
+    #[cfg(test)]
+    tests::count_made();
     let describe = |error: Retained<objc2_foundation::NSError>| error.to_string();
-    let library = device
-        .newLibraryWithSource_options_error(
-            &NSString::from_str(source_of(if draft { DRAFT } else { 0 })),
-            Some(&MTLCompileOptions::new()),
-        )
-        .map_err(describe)?;
     let function = |name: &str| {
         library
             .newFunctionWithName(&NSString::from_str(name))

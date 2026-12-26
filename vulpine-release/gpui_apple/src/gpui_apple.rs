@@ -23,6 +23,8 @@ mod text_system;
 
 use objc2::MainThreadMarker;
 
+/// vulpine (HFX55, FOX9-d896015b): a picture's pixels put on the GPU ahead, once for every window.
+pub use fast::given_images::give as vulpine_give_image;
 pub use dispatcher::{AppleActivity, AppleDispatcher};
 pub use gpu_painter::{
     MetalDrawContext, MetalPaintContext, MetalPainter, MetalPrepareContext, MetalSharedPainter,
@@ -35,6 +37,9 @@ pub use text_system::AppleTextSystem;
 /// vulpine (FOX9-894bf2): the shader effect's frame GPU times, for its measurement runs.
 #[cfg(feature = "vulpine-effect")]
 pub use fast::shader_effect::take_frame_gpu_ms as vulpine_effect_frame_gpu_ms;
+/// vulpine (HFX55, FOX9-726417e9): the effects' shaders, made before the frame that first shows one.
+#[cfg(feature = "vulpine-effect")]
+pub use fast::shader_effect::make_ready as vulpine_effects_make_ready;
 /// vulpine (HFX29): whether the draft look, which is drawn over several frames, wants another.
 #[cfg(feature = "vulpine-effect")]
 pub use fast::shader_effect::{DraftWants as VulpineDraftWants, draft_wants as vulpine_draft_wants};

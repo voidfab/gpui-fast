@@ -22,6 +22,8 @@ pub(crate) mod dynamic_textures;
 pub(crate) mod font_fallbacks;
 #[cfg(feature = "font-kit")]
 pub(crate) mod font_traits;
+// vulpine (HFX55, FOX9-d896015b): a picture's pixels put on the GPU ahead, once for every window.
+pub(crate) mod given_images;
 pub(crate) mod layers;
 pub(crate) mod paths;
 pub(crate) mod rounded_clip;

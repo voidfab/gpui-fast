@@ -1,0 +1,166 @@
+// Modified by Longbridge for gpui-fast.
+//! Two windows' renderers, each with its own atlas, and a picture put on the GPU from another thread.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use anyhow::Result;
+use gpui::{
+    AtlasKey, AtlasTile, Bounds, ContentMask, DevicePixels, PlatformAtlas as _, PolychromeSprite,
+    RenderImage, RenderImageParams, ScaledPixels, Scene, point, size,
+};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::MTLTexture;
+
+use super::{GIVEN, give};
+use crate::metal_renderer::MetalRenderer;
+
+const SIDES: [u32; 2] = [1100, 1030];
+
+/// A picture whose every pixel tells its place.
+fn picture([width, height]: [u32; 2]) -> Arc<RenderImage> {
+    let pixels = image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([x as u8, y as u8, (x / 256 + y / 256 * 16) as u8, 255])
+    });
+    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+}
+
+fn key(image: &RenderImage) -> RenderImageParams {
+    RenderImageParams {
+        image_id: image.id,
+        frame_index: 0,
+    }
+}
+
+/// `image`'s tile in the window's atlas, as `paint_image` asks for it, and whether its pixels were put there for it.
+fn drawn(window: &MetalRenderer, image: &RenderImage) -> Result<(AtlasTile, bool)> {
+    let mut uploads = false;
+    let tile =
+        window
+            .sprite_atlas()
+            .get_or_insert_with(AtlasKey::Image(key(image)), &mut || {
+                uploads = true;
+                let bytes = image.as_bytes(0).expect("one frame");
+                Ok(Some((image.size(0), Cow::Borrowed(bytes))))
+            })?;
+    Ok((tile.expect("a tile"), uploads))
+}
+
+fn texture(window: &MetalRenderer, tile: AtlasTile) -> Retained<ProtocolObject<dyn MTLTexture>> {
+    let texture = window.sprite_atlas().metal_texture(tile.texture_id);
+    texture.expect("the tile's texture")
+}
+
+/// A frame that shows the picture whole, half a pixel off, so its edges and its neighbours are sampled too.
+fn frame(window: &mut MetalRenderer, tile: AtlasTile) -> Result<image::RgbaImage> {
+    let [width, height] = SIDES.map(|side| side as f32);
+    let bounds = Bounds::new(
+        point(ScaledPixels::from(8.5), ScaledPixels::from(8.5)),
+        size(ScaledPixels::from(width), ScaledPixels::from(height)),
+    );
+    let mut scene = Scene::default();
+    scene.insert_primitive(PolychromeSprite {
+        order: 0,
+        pad: 0,
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds,
+        content_mask: ContentMask { bounds },
+        corner_radii: Default::default(),
+        corner_smoothing: 0.0,
+        smoothing_pad: 0,
+        tile,
+    });
+    scene.finish();
+    window.render_scene_to_image(&scene, size(DevicePixels(1120), DevicePixels(1050)))
+}
+
+fn given_now(image: &RenderImage) -> bool {
+    GIVEN.lock().iter().any(|g| g.key == key(image))
+}
+
+fn give_elsewhere(image: &Arc<RenderImage>) {
+    let image = image.clone();
+    let gives = std::thread::spawn(move || give(&image));
+    gives.join().expect("given");
+}
+
+/// Two windows draw a picture given ahead: neither uploads it, both have the one texture, and it looks as it does in a
+/// window that uploaded it.
+#[test]
+fn a_picture_given_ahead_is_on_the_gpu_once_for_two_windows() -> Result<()> {
+    let image = picture(SIDES);
+    let mut uploading = MetalRenderer::new_headless(Default::default())?;
+    let (tile, uploaded) = drawn(&uploading, &image)?;
+    assert!(uploaded, "nobody gave it");
+    let want = frame(&mut uploading, tile)?;
+
+    give_elsewhere(&image);
+    let mut windows = [(); 2].map(|()| MetalRenderer::new_headless(Default::default()));
+    let mut textures = vec![];
+    for window in &mut windows {
+        let window = window.as_mut().expect("a renderer");
+        let (tile, uploaded) = drawn(window, &image)?;
+        assert!(!uploaded, "a window put it on the GPU again");
+        assert!(frame(window, tile)? == want, "it looks another way");
+        assert_eq!(drawn(window, &image)?.0, tile);
+        // nothing else goes into the texture the windows share
+        let (other, _) = drawn(window, &picture([64, 64]))?;
+        assert_ne!(other.texture_id, tile.texture_id);
+        textures.push(texture(window, tile));
+    }
+    assert_eq!(
+        Retained::as_ptr(&textures[0]),
+        Retained::as_ptr(&textures[1])
+    );
+    Ok(())
+}
+
+/// A window that closes, or drops the picture, leaves it to the other; the last hold but the windows' goes with the drop.
+#[test]
+fn a_window_that_closes_or_drops_the_picture_leaves_the_others() -> Result<()> {
+    let image = picture(SIDES);
+    give_elsewhere(&image);
+    let window = || MetalRenderer::new_headless(Default::default());
+    let (closes, drops, mut stays) = (window()?, window()?, window()?);
+    let mut tiles = vec![];
+    for window in [&closes, &drops, &stays] {
+        let (tile, uploaded) = drawn(window, &image)?;
+        assert!(!uploaded);
+        tiles.push(tile);
+    }
+    let before = frame(&mut stays, tiles[2])?;
+    drop(closes);
+    assert!(given_now(&image), "a window that comes next has it still");
+    drops.sprite_atlas().remove(&AtlasKey::Image(key(&image)));
+    assert!(!given_now(&image));
+    assert!(
+        drops
+            .sprite_atlas()
+            .metal_texture(tiles[1].texture_id)
+            .is_none()
+    );
+    assert!(frame(&mut stays, tiles[2])? == before);
+    // shown again after the drop: that window uploads it, as it would any
+    assert!(drawn(&drops, &image)?.1);
+    Ok(())
+}
+
+/// A small picture shares a texture with others, so it is not given; a picture nobody has any more is let go.
+#[test]
+fn a_small_picture_is_left_and_a_dead_one_let_go() -> Result<()> {
+    let small = picture([1100, 64]);
+    give(&small);
+    assert!(!given_now(&small));
+    let window = MetalRenderer::new_headless(Default::default())?;
+    assert!(drawn(&window, &small)?.1);
+
+    let image = picture(SIDES);
+    give(&image);
+    assert!(given_now(&image));
+    let dead = key(&image);
+    drop(image);
+    give(&small);
+    assert!(!GIVEN.lock().iter().any(|g| g.key == dead));
+    Ok(())
+}
