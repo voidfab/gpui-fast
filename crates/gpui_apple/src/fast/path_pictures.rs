@@ -343,12 +343,12 @@ fn cells(
                 continue;
             }
             let at = |y: f32| {
-                if q.1 - p.1 < f32::EPSILON {
+                if q.1 <= p.1 {
                     return p.0;
                 }
                 p.0 + (q.0 - p.0) * ((y - p.1) / (q.1 - p.1)).clamp(0., 1.)
             };
-            let ends = if q.1 - p.1 < f32::EPSILON {
+            let ends = if q.1 <= p.1 {
                 [p.0, q.0]
             } else {
                 [at(from), at(to)]
