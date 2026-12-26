@@ -181,6 +181,7 @@ pub struct MetalRenderer {
     pub(crate) gpu_paint: crate::gpu_painter::RendererState,
     /// vulpine (FOX9-a010dd): backdrop blur's pipelines and scratch, made on the first frame that blurs.
     pub(crate) backdrop: crate::fast::backdrop::Backdrop,
+    pub(crate) fast_path_pictures: crate::fast::path_pictures::PathPictures,
     /// vulpine (HFX29): the draft look's sheets, one for each group that has it.
     #[cfg(feature = "vulpine-effect")]
     pub(crate) drafts: std::cell::RefCell<crate::fast::shader_effect::Desks>,
@@ -461,6 +462,7 @@ impl MetalRenderer {
         // SAFETY: The successful create call transfers ownership of this non-null cache.
         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
         let backdrop = crate::fast::backdrop::Backdrop::new(&library);
+        let fast_path_pictures = crate::fast::path_pictures::PathPictures::new(&device, &library, pixel_format, PATH_SAMPLE_COUNT)?;
 
         Ok(Self {
             device,
@@ -498,6 +500,7 @@ impl MetalRenderer {
             fast_layers: crate::fast::layers::TileCache::default(),
             gpu_paint: crate::gpu_painter::RendererState::default(),
             backdrop,
+            fast_path_pictures,
             #[cfg(feature = "vulpine-effect")]
             drafts: Default::default(),
         })
@@ -1854,7 +1857,7 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-fn build_path_sprite_pipeline_state(
+pub(crate) fn build_path_sprite_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,
@@ -1889,7 +1892,7 @@ fn build_path_sprite_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-fn build_path_rasterization_pipeline_state(
+pub(crate) fn build_path_rasterization_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     label: &str,

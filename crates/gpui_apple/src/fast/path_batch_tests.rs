@@ -326,3 +326,23 @@ fn paths_in_a_rounded_card_look_as_they_do_one_at_a_time(cx: &mut gpui::TestAppC
         });
     assert_eq!(off, (0, 0), "channels that differ, and by how much at most");
 }
+
+/// Paths that fill more than one picture add some, at most three as large as the frame, and a while without them lets
+/// them go.
+#[test]
+fn the_pictures_a_frame_adds_are_few_and_let_go() {
+    let mut renderer = renderer();
+    let crowded = scene(&thicket(200), Drawn::Together);
+    let quiet = scene(&thicket(1), Drawn::Together);
+    render(&mut renderer, &quiet);
+    assert_eq!(renderer.fast_path_pictures.added.count(), 0);
+    render(&mut renderer, &crowded);
+    assert_eq!(
+        renderer.fast_path_pictures.added.count(),
+        super::path_pictures::MAX_PICTURES - 1
+    );
+    for _ in 0..130 {
+        render(&mut renderer, &quiet);
+    }
+    assert_eq!(renderer.fast_path_pictures.added.count(), 0);
+}

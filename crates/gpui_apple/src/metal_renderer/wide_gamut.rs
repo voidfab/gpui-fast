@@ -179,6 +179,8 @@ impl MetalRenderer {
             format,
             self.path_sample_count,
         )?;
+        let fast_path_pictures =
+            crate::fast::path_pictures::PathPictures::new(device, &library, format, self.path_sample_count)?;
         if let Some(layer) = &self.layer {
             tag_layer(layer, format);
         }
@@ -191,6 +193,7 @@ impl MetalRenderer {
         self.surfaces_bgra_pipeline_state = surfaces_bgra;
         self.path_sprites_pipeline_state = path_sprites;
         self.paths_rasterization_pipeline_state = paths_rasterization;
+        self.fast_path_pictures = fast_path_pictures;
         self.pixel_format = format;
         // The path intermediates and the layer tiles are render targets of the old format. The intermediates are
         // kept while their size holds, so they are dropped first.
