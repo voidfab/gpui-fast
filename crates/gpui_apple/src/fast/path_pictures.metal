@@ -11,16 +11,14 @@ struct FastPathLook {
   Background color;
   // What a gradient is laid over.
   Bounds_ScaledPixels bounds;
-  // What may be seen of the path.
-  Bounds_ScaledPixels clip;
 };
 
 // A path, or the part of one that lies in some cells of the window.
 struct FastPathPlace {
   // What is copied from it.
   Bounds_ScaledPixels seen;
-  // The whole pixels it lies in, from and to.
-  packed_float4 pixels;
+  // What of the window may show in it, from and to. The samples outside are left out.
+  packed_float4 within;
   // From the window to the picture, whole and even pixels.
   packed_float2 offset;
   uint path;
@@ -30,43 +28,32 @@ struct FastPathVertexOutput {
   float4 position [[position]];
   float2 st_position;
   uint place [[flat]];
-  float clip_distance [[clip_distance]][4];
 };
 
-struct FastPathFragmentInput {
-  float4 position [[position]];
-  float2 st_position;
-  uint place [[flat]];
+struct FastPathFragmentOutput {
+  float4 color [[color(0)]];
+  uint samples [[sample_mask]];
 };
 
 vertex FastPathVertexOutput fast_path_vertex(
   uint vertex_id [[vertex_id]],
   constant FastPathVertex *vertices [[buffer(0)]],
   constant float *side [[buffer(1)]],
-  constant FastPathPlace *places [[buffer(2)]],
-  constant FastPathLook *paths [[buffer(3)]]
+  constant FastPathPlace *places [[buffer(2)]]
 ) {
   FastPathVertex v = vertices[vertex_id];
   constant FastPathPlace &place = places[v.place];
-  constant FastPathLook &path = paths[place.path];
-  float2 xy = v.xy;
-  // In steps of 1/1024 px, and with a viewport whose sides are powers of two, every step to the picture's pixels is exact,
-  // so a corner lies the same way on them wherever its picture has the path.
-  float2 at = round(xy * 1024.) / 1024. + float2(place.offset);
+  // The chip keeps a corner to 1/256 px, and one half way between two such steps goes to the one or the other by where in
+  // the picture it lies. So it is put on a step here, before it is moved. With a viewport whose sides are powers of two
+  // everything after this is exact, and a corner lies the same way on the pixels wherever its picture has the path.
+  float2 at = round(float2(v.xy) * 256.) / 256. + float2(place.offset);
   // The viewport reaches from one side before the picture to two after it.
   float4 position = float4((at * (.5 / *side) - .5) * float2(1., -1.), 0., 1.);
-  float2 low = float2(path.clip.origin.x, path.clip.origin.y);
-  float2 high = low + float2(path.clip.size.width, path.clip.size.height);
-  return FastPathVertexOutput{
-    position,
-    float2(v.st),
-    v.place,
-    {xy.x - low.x, high.x - xy.x, xy.y - low.y, high.y - xy.y}
-  };
+  return FastPathVertexOutput{position, float2(v.st), v.place};
 }
 
-fragment float4 fast_path_fragment(
-  FastPathFragmentInput input [[stage_in]],
+fragment FastPathFragmentOutput fast_path_fragment(
+  FastPathVertexOutput input [[stage_in]],
   constant FastPathPlace *places [[buffer(2)]],
   constant FastPathLook *paths [[buffer(3)]]
 ) {
@@ -75,9 +62,17 @@ fragment float4 fast_path_fragment(
   constant FastPathPlace &place = places[input.place];
   constant FastPathLook &path = paths[place.path];
   float2 at = input.position.xy - float2(place.offset);
-  // A triangle is drawn whole into each part it reaches: cut here by whole pixels, its edges stay the edges it has.
-  float4 pixels = place.pixels;
-  if (any(at < pixels.xy) || any(at > pixels.zw)) {
+  // A triangle is drawn whole into each part it reaches, and is cut by its mask here, sample by sample. A clip distance
+  // would give it new corners on the chip's steps, which turn its edges by up to 1/400 px: enough for a sample beside one
+  // to fall to the other side, by where the mask is.
+  float4 within = place.within;
+  float2 corner = at - .5;
+  uint samples = 0;
+  for (uint index = 0; index < get_num_samples(); index++) {
+    float2 spot = corner + get_sample_position(index);
+    samples |= uint(all(spot >= within.xy) && all(spot < within.zw)) << index;
+  }
+  if (samples == 0) {
     discard_fragment();
   }
   Background background = path.color;
@@ -98,7 +93,7 @@ fragment float4 fast_path_fragment(
   float4 color = fill_color(
     background, at, path.bounds,
     gradient_color.solid, gradient_color.color0, gradient_color.color1);
-  return float4(color.rgb * color.a * alpha, alpha * color.a);
+  return FastPathFragmentOutput{float4(color.rgb * color.a * alpha, alpha * color.a), samples};
 }
 
 struct FastPathCopyOutput {
