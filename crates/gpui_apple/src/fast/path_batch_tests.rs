@@ -426,9 +426,141 @@ fn a_large_path_cut_into_parts_looks_the_same_among_others() {
         assert_eq!(apart(&cut, &shot(&mut renderer, false, before)), (0, 0));
         assert_eq!(apart(&whole, &shot(&mut renderer, true, before)), (0, 0));
     }
-    // Drawn whole it is as good as the same: the chip's sums for a line hundreds of px long are out by up to 1/1000 px,
-    // so one of the four samples of a pixel may fall to the other side of an edge that runs through it.
     assert!(drawn > 50_000);
+    // to 1 of 255, the gradient's own rounding
     let (pixels, most) = apart(&whole, &cut);
-    assert!(pixels <= 1 && most <= 64, "{pixels} apart, by {most}");
+    assert!(most <= 1, "{pixels} apart, by {most}");
+}
+
+/// Lines hundreds of px long, one path, seen through `mask` in a frame `side` px wide.
+fn long_lines(seed: u32, side: f32, mask: Bounds<ScaledPixels>) -> Scene {
+    let mut seed = seed;
+    let mut next = || {
+        seed = seed.wrapping_mul(48_271) % 0x7fff_ffff;
+        (seed % 100_000) as f32 / 100_000. * (side - 20.) + 10.
+    };
+    let mut path = Path::new(point(px(20.), px(30.)));
+    let solid = (point(0., 1.), point(0., 1.), point(0., 1.));
+    for _ in 0..24 {
+        let (a, b) = ((next(), next()), (next(), next()));
+        path.move_to(point(px(a.0), px(a.1)));
+        let long = (b.0 - a.0).hypot(b.1 - a.1);
+        let (x, y) = ((a.1 - b.1) / long, (b.0 - a.0) / long);
+        let at = |p: (f32, f32), by: f32| point(px(p.0 + x * by), px(p.1 + y * by));
+        path.push_triangle((at(a, 0.), at(a, 1.2), at(b, 0.)), solid);
+        path.push_triangle((at(a, 1.2), at(b, 1.2), at(b, 0.)), solid);
+    }
+    let mut path = path.scale(1.);
+    path.content_mask = ContentMask { bounds: mask };
+    path.color = rgb(0xffffff).into();
+    let mut scene = Scene::default();
+    scene.insert_primitive(path);
+    scene.finish();
+    scene
+}
+
+/// How many pixels of `seen` that lie wholly in `mask` are off `whole` by over 1 of 255, and by how much at most. A pixel
+/// the mask cuts has no more of the path than `whole`, and one outside has none.
+fn off_the_whole(
+    whole: &image::RgbaImage,
+    seen: &image::RgbaImage,
+    [x, y, right, bottom]: [f32; 4],
+) -> (usize, u8) {
+    let (mut count, mut most) = (0, 0);
+    for ((at_x, at_y, seen), whole) in seen.enumerate_pixels().zip(whole.pixels()) {
+        let (left, top) = (at_x as f32, at_y as f32);
+        let by = if left >= x && top >= y && left + 1. <= right && top + 1. <= bottom {
+            whole.0[0].abs_diff(seen.0[0])
+        } else if left + 1. <= x || top + 1. <= y || left >= right || top >= bottom {
+            seen.0[0]
+        } else {
+            seen.0[0].saturating_sub(whole.0[0])
+        };
+        count += usize::from(by > 1);
+        most = most.max(by);
+    }
+    (count, most)
+}
+
+/// What is seen of a path is what the whole of it has there, however little of it that is: a mask cuts a path by its
+/// samples and gives it no new corners.
+#[test]
+fn a_path_seen_in_part_is_the_path_seen_whole() {
+    const SIDE: f32 = 1400.;
+    let mut renderer = renderer();
+    let mut shot = |seed: u32, [x, y, right, bottom]: [f32; 4]| {
+        let at = |x: f32, y: f32| point(ScaledPixels(x), ScaledPixels(y));
+        let mask = Bounds::from_corners(at(x, y), at(right, bottom));
+        renderer
+            .render_scene_to_image(
+                &long_lines(seed, SIDE, mask),
+                size(DevicePixels(SIDE as i32), DevicePixels(SIDE as i32)),
+            )
+            .expect("a readback")
+    };
+    let mut off = vec![];
+    let mut drawn = 0;
+    for seed in 1..=12 {
+        let whole = shot(seed, [0., 0., SIDE, SIDE]);
+        for mask in [
+            [0., 0., SIDE, 977.],
+            [0., 977., SIDE, SIDE],
+            [331., 0., 1031., SIDE],
+            [500., 500., 561., 563.],
+            [130., 640., 520., 730.],
+            [130.3, 640.6, 520.2, 730.4],
+            [700.5, 700.25, 1399.5, 1000.75],
+        ] {
+            let seen = shot(seed, mask);
+            drawn += seen.pixels().filter(|pixel| pixel.0[0] > 0).count();
+            let (count, most) = off_the_whole(&whole, &seen, mask);
+            if count > 0 {
+                off.push(format!("lines {seed} in {mask:?}: {count} px, by {most}"));
+            }
+        }
+    }
+    assert!(drawn > 200_000, "{drawn}");
+    assert!(off.is_empty(), "{off:#?}");
+}
+
+/// The outline of a target's area on a map, half of it under water: a sample of pixel (1029, 1397) lies 0.00004 px from an
+/// edge 173 px long (FOX9-e16a16a6).
+#[test]
+fn a_sample_beside_an_edge_stays_on_its_side_under_any_mask() {
+    const WIDE: (i32, i32) = (2880, 1800);
+    let solid = (point(0., 1.), point(0., 1.), point(0., 1.));
+    let at = |x: f32, y: f32| point(px(x), px(y));
+    let (a, b, c) = (
+        at(1_042.355_5, 1_519.800_8),
+        at(1_044.644_5, 1_517.199_2),
+        at(1_022.789_06, 1_345.335_9),
+    );
+    let mut renderer = renderer();
+    let mut shot = |mask: [f32; 4]| {
+        let mut path = Path::new(a);
+        path.push_triangle((a, b, c), solid);
+        path.push_triangle((a, c, at(1_020.210_94, 1_345.664_1)), solid);
+        let mut path = path.scale(1.);
+        let at = |x: f32, y: f32| point(ScaledPixels(x), ScaledPixels(y));
+        path.content_mask = ContentMask {
+            bounds: Bounds::from_corners(at(mask[0], mask[1]), at(mask[2], mask[3])),
+        };
+        path.color = rgb(0xffffff).into();
+        let mut scene = Scene::default();
+        scene.insert_primitive(path);
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(WIDE.0), DevicePixels(WIDE.1)))
+            .expect("a readback")
+    };
+    let whole = shot([66., 666., 1822., 1702.]);
+    assert!(whole.get_pixel(1029, 1397).0[0] > 0);
+    for mask in [
+        [66., 666., 1822., 1452.],
+        [66., 1380., 1822., 1702.],
+        [1000., 1390., 1040., 1400.],
+    ] {
+        let seen = shot(mask);
+        assert_eq!(off_the_whole(&whole, &seen, mask).0, 0, "{mask:?}");
+    }
 }
