@@ -15,7 +15,9 @@
 //! into the runs of [`CELL`]s its triangles reach, each with a place of its own, unless they fill most of its box.
 //!
 //! A place is a whole, even number of pixels from where the path is seen: the samples and the 2 x 2 blocks its curves
-//! take their slopes from are then the same in every place.
+//! take their slopes from are then the same in every place. Its corners are put on the chip's own steps before they are
+//! moved, and a mask cuts it sample by sample and not by new corners (FOX9-e16a16a6): so its edges are the same whole, in
+//! parts and half hidden. See the shaders.
 
 use std::{mem, ops::Range, ptr::NonNull};
 
@@ -47,6 +49,9 @@ const KEPT_FRAMES: u32 = 120;
 const CELL: i32 = 64;
 /// A path is not cut where its cells hold more than this share of its box.
 const FULL: f32 = 0.75;
+/// A path that is not cut and reaches this many px out of what is seen of it is drawn by itself, within its place alone:
+/// what lies outside would be worked out for every pixel there and thrown away.
+const SPILL: f32 = (CELL * CELL) as f32;
 /// How many of a picture's lowest shelves are tried for a path.
 const SHELVES_TRIED: usize = 8;
 
@@ -161,14 +166,13 @@ struct Vertex {
 struct Look {
     color: Background,
     bounds: Bounds<ScaledPixels>,
-    clip: Bounds<ScaledPixels>,
 }
 
 /// `FastPathPlace` in path_pictures.metal.
 #[repr(C)]
 struct Place {
     seen: Bounds<ScaledPixels>,
-    pixels: [f32; 4],
+    within: [f32; 4],
     offset: Point<f32>,
     path: u32,
 }
@@ -180,13 +184,23 @@ pub(crate) struct Plan {
     first: Vec<u32>,
     /// Each place's picture, counted over all rounds.
     picture_of: Vec<u32>,
-    /// Each picture's vertices.
-    pictures: Vec<Range<usize>>,
+    /// What is drawn, picture by picture.
+    draws: Vec<Draw>,
+    /// How many pictures, over all rounds.
+    pictures: usize,
     written: Option<Written>,
     /// The next path to copy.
     next: usize,
     /// The round whose pictures are drawn.
     round: usize,
+}
+
+/// Vertices drawn at once into one picture.
+struct Draw {
+    picture: usize,
+    vertices: Range<usize>,
+    /// Nothing is drawn outside this box `[x, y, w, h]` of the picture. None: all of it is free.
+    only: Option<[i32; 4]>,
 }
 
 /// What a plan wrote for the GPU.
@@ -205,9 +219,9 @@ struct Shelves {
     bottom: i32,
 }
 
-/// By what a path of this size is moved. The chip's sums for a long thin triangle hang on where it lies in the chip's
-/// tiles, and could give or take a sample on the seam of two: a large path moves by whole cells, a small one by the 2 px
-/// its samples and derivatives need.
+/// By what a path of this size is moved. The place on a curve that a pixel is given hangs in its last bits on where in the
+/// picture the pixel lies, which can turn a curve's soft edge by 1 of 255: a large path moves by whole cells, which kept it
+/// the same wherever it was tried, a small one by the 2 px its samples and slopes need.
 fn step(w: i32, h: i32) -> i32 {
     if w.max(h) > CELL { CELL } else { 2 }
 }
@@ -291,6 +305,11 @@ fn seen(
     );
     let (right, bottom) = (end.x.0.ceil() as i32, end.y.0.ceil() as i32);
     Some((clip, [x, y, right.min(wide) - x, bottom.min(tall) - y]))
+}
+
+/// Whether `path` reaches so far out of the box `[x, y, w, h]` it is seen in that it is worth a draw of its own.
+fn spills(path: &Path<ScaledPixels>, [_, _, w, h]: [i32; 4]) -> bool {
+    path.bounds.size.width.0 * path.bounds.size.height.0 - (w * h) as f32 > SPILL
 }
 
 /// The rows and columns of cells one path's triangles reach, kept between frames.
@@ -513,13 +532,20 @@ impl Plan {
             if let Some((clip, whole)) = seen(path, room) {
                 let parted = cut.find(path, whole);
                 let first = places.len();
+                let end = clip.bottom_right();
                 let step = step(whole[2], whole[3]);
                 let mut lay = |part: [i32; 4]| {
                     let (seen, [x, y, w, h]) = part_of(clip, whole, part);
                     if let Some([to_x, to_y]) = pictures.place([x, y, w, h], room, step) {
                         places.push(Place {
                             seen,
-                            pixels: [x, y, x + w, y + h].map(|v| v as f32),
+                            // from the clip's own corners, so that parts side by side agree where it cuts a pixel
+                            within: [
+                                clip.origin.x.0.max(x as f32),
+                                clip.origin.y.0.max(y as f32),
+                                end.x.0.min((x + w) as f32),
+                                end.y.0.min((y + h) as f32),
+                            ],
                             offset: point((to_x - x) as f32, (to_y - y) as f32),
                             path: index as u32,
                         });
@@ -537,10 +563,7 @@ impl Plan {
                     .get(first)
                     .map_or(pictures.count, |&at| at as usize);
                 for picture in from..pictures.count {
-                    while plan.pictures.len() <= picture {
-                        let at = cut.vertices.len();
-                        plan.pictures.push(at..at);
-                    }
+                    let start = cut.vertices.len();
                     if parted {
                         let in_picture = &plan.picture_of[first..];
                         cut.write(path, whole, first, |run| {
@@ -553,17 +576,36 @@ impl Plan {
                             place: first as u32,
                         }));
                     }
-                    plan.pictures[picture].end = cut.vertices.len();
+                    let only = places
+                        .get(first)
+                        .filter(|_| !parted && spills(path, whole))
+                        .map(|place| {
+                            let [x, y, w, h] = whole;
+                            [x + place.offset.x as i32, y + place.offset.y as i32, w, h]
+                        });
+                    let end = cut.vertices.len();
+                    match plan.draws.last_mut() {
+                        Some(last)
+                            if last.picture == picture && last.only.is_none() && only.is_none() =>
+                        {
+                            last.vertices.end = end;
+                        }
+                        _ => plan.draws.push(Draw {
+                            picture,
+                            vertices: start..end,
+                            only,
+                        }),
+                    }
                 }
             }
             plan.first.push(places.len() as u32);
         }
-        let written = (!plan.pictures.is_empty())
+        plan.pictures = pictures.count;
+        let written = (plan.pictures > 0)
             .then(|| {
                 let looks = paths.iter().map(|path| Look {
                     color: path.color,
                     bounds: path.clipped_bounds(),
-                    clip: seen(path, room).map_or(Bounds::default(), |(clip, _)| clip),
                 });
                 anyhow::Ok(Written {
                     vertices: writer.write(&cut.vertices)?,
@@ -582,7 +624,7 @@ impl Plan {
         renderer
             .fast_path_pictures
             .added
-            .fit(&device, &own, plan.pictures.len())?;
+            .fit(&device, &own, plan.pictures)?;
         Ok(plan)
     }
 
@@ -597,14 +639,8 @@ impl Plan {
             return Ok(());
         };
         let from = self.round * MAX_PICTURES;
-        for (slot, range) in self
-            .pictures
-            .iter()
-            .skip(from)
-            .take(MAX_PICTURES)
-            .enumerate()
-        {
-            let picture = picture(renderer, slot)?;
+        for number in from..self.pictures.min(from + MAX_PICTURES) {
+            let picture = picture(renderer, number - from)?;
             let descriptor = MTLRenderPassDescriptor::new();
             // SAFETY: Index zero is within the render pass's color attachment array.
             let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
@@ -638,16 +674,10 @@ impl Plan {
                 znear: 0.,
                 zfar: 1.,
             });
-            encoder.setScissorRect(MTLScissorRect {
-                x: 0,
-                y: 0,
-                width: picture.width(),
-                height: picture.height(),
-            });
             encoder.setRenderPipelineState(&renderer.fast_path_pictures.draw);
             // SAFETY: The bindings hold this frame's vertices, places and looks at aligned offsets, in the layouts of the
-            // shader's structs, and the range lies within the vertices. Metal retains the buffers, `writer.finish`
-            // publishes them before submission, and the viewport's bytes are copied from a live value.
+            // shader's structs. Metal retains the buffers, `writer.finish` publishes them before submission, and the
+            // viewport's bytes are copied from a live value.
             unsafe {
                 let Written {
                     vertices,
@@ -661,14 +691,27 @@ impl Plan {
                     1,
                 );
                 encoder.setVertexBuffer_offset_atIndex(Some(&places.buffer), places.offset, 2);
-                encoder.setVertexBuffer_offset_atIndex(Some(&looks.buffer), looks.offset, 3);
                 encoder.setFragmentBuffer_offset_atIndex(Some(&places.buffer), places.offset, 2);
                 encoder.setFragmentBuffer_offset_atIndex(Some(&looks.buffer), looks.offset, 3);
-                encoder.drawPrimitives_vertexStart_vertexCount(
-                    MTLPrimitiveType::Triangle,
-                    range.start,
-                    range.end - range.start,
-                );
+            }
+            let all = [0, 0, picture.width(), picture.height()];
+            for draw in self.draws.iter().filter(|draw| draw.picture == number) {
+                // a place lies within its picture, so no side is negative
+                let [x, y, width, height] = draw.only.map_or(all, |only| only.map(|v| v as usize));
+                encoder.setScissorRect(MTLScissorRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+                // SAFETY: The range lies within the vertices bound above.
+                unsafe {
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Triangle,
+                        draw.vertices.start,
+                        draw.vertices.end - draw.vertices.start,
+                    );
+                }
             }
             encoder.endEncoding();
         }
